@@ -45,6 +45,7 @@ RUN test -n "${ZIG_SHA256}" || { echo "ZIG_SHA256 build arg is required" >&2; ex
 # They are installed in lib/ beside the server, where it looks first. PNG needs no library.
 # Both build from source on aarch64; libjpeg-turbo uses its own NEON paths there and never calls nasm.
 FROM toolchain AS codecs
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG JPEG_TURBO_VERSION=3.1.4.1
 ARG JPEG_TURBO_SHA256=ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
 ARG WEBP_VERSION=1.6.0
@@ -75,6 +76,8 @@ RUN curl -fsSL --retry 3 -o webp.tar.gz \
 # ---------------------------------------------------------------------------------------------------------------------
 # Engine build: TensorFold at TF_REF, patches/engine/*.patch applied in filename order, kernels for SM only.
 FROM toolchain AS build
+# Shell is not inherited across stages; these RUNs use bashism (shopt, arrays, [[ ]]), and the base's /bin/sh is dash.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG XGRAMMAR_REPO=https://github.com/mlc-ai/xgrammar.git
 ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
@@ -154,6 +157,7 @@ RUN shopt -s nullglob \
 # in lib/ beside the server, where --vision finds it on the first video_url request. Off, this stage is an empty
 # directory and the image is the same as without it.
 FROM build AS video
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG WITH_VIDEO=0
 ARG ZIG_CPU=native
 RUN --mount=type=cache,id=tensorfold-zig-global,target=/root/.cache/zig \
