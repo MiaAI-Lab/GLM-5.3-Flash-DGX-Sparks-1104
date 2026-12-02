@@ -21,7 +21,8 @@ worker_host() { printf '%s' "${WORKER#*@}"; }
 # CONTAINER_RT_SUDO are exported, and the rank containers run over the same runtime as this script.
 wssh() {
   local a remote='' pre
-  pre=$(remote_ctr)
+  # command substitution strips trailing newlines; without one, a function body would run into the next word
+  pre="$(remote_ctr)"$'\n'
   for a in "$@"; do
     case "$a" in '$HOME'|'$HOME'/*) remote+=" \"$a\"" ;; *) remote+=" $(printf '%q' "$a")" ;; esac
   done

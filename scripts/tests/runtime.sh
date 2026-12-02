@@ -66,6 +66,8 @@ check 'remote_ctr declares rt_root and rt_free_gb too' \
   "bash -c 'source \"$PWD/scripts/config.sh\"; remote_ctr' | grep -q 'rt_free_gb'"
 check 'wssh and wssh_n carry remote_ctr to the worker' \
   "grep -q 'pre=\$(remote_ctr)' scripts/nodes.sh && grep -q 'pre=\$(remote_ctr)' scripts/tp4.sh"
+check 'wssh and wssh_n re-add the newline command substitution strips (function body must not run into the word)' \
+  "grep -q 'pre=\"\$(remote_ctr)\"' scripts/nodes.sh && grep -q 'pre=\"\$(remote_ctr)\"' scripts/tp4.sh"
 
 # NFS volume options differ by runtime, and both match what the worker's volume inspect returns.
 nfs_words() { CONTAINER_RT="$1" bash -c "source \"$PWD/scripts/config.sh\"; source \"$PWD/scripts/nodes.sh\"; nfs_opts_words /mnt/model 10.0.0.1"; }

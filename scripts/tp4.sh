@@ -25,7 +25,7 @@ whost() { local t; t=$(wtarget "$1"); printf '%s' "${t#*@}"; }
 # helpers) mean the same runtime there as here.
 wssh_n() {
   local i=$1 a remote='' pre
-  pre=$(remote_ctr)
+  pre="$(remote_ctr)"$'\n'
   shift
   for a in "$@"; do
     case "$a" in '$HOME'|'$HOME'/*) remote+=" \"$a\"" ;; *) remote+=" $(printf '%q' "$a")" ;; esac
