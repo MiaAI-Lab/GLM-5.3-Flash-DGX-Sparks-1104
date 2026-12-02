@@ -106,16 +106,16 @@ tp4_worker_disk() {
 # --- the image on every Spark --------------------------------------------------------------------------------------------
 tp4_image_ident() { local s; s=$(wssh_n "$1" ctr image inspect -f "$IMAGE_IDENT" "$2" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
 # Every worker runs the very image this Spark holds; a missing or different copy is streamed there (docker save | ssh
-# ctr load), the Spark across the ring through a neighbour.
+# remote_load_cmd), the Spark across the ring through a neighbour.
 tp4_ship_image() {
   local i here there
   if [[ "$DRY_RUN" == 1 ]]; then
     log 'Compare the image on every Spark by content; where a worker'"'"'s copy differs or is missing:'
     for i in $(worker_ids); do
       if [[ "$CONTAINER_RT" == podman ]]; then
-        plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$(wtarget "$i")" ctr load
+        plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$(wtarget "$i")" "$(rtc) load"
       else
-        plan "${RT[@]}" save "$IMAGE" '|' ssh "$(wtarget "$i")" ctr load
+        plan "${RT[@]}" save "$IMAGE" '|' ssh "$(wtarget "$i")" "$(rtc) load"
       fi
     done
     return 0
@@ -127,7 +127,7 @@ tp4_ship_image() {
     if [[ "$here" == "$there" ]]; then log "[I_IMAGE] $(whost "$i") already runs this image ($IMAGE, ${here:0:12})."; continue; fi
     log "Sending $IMAGE to $(whost "$i") (its copy is ${there:0:12}); this takes a few minutes."
     # shellcheck disable=SC2086
-    rt_save "$IMAGE" | ssh $SSH_OPTS -o Compression=no -- "$(wtarget "$i")" ctr load >/dev/null \
+    rt_save "$IMAGE" | ssh $SSH_OPTS -o Compression=no -- "$(wtarget "$i")" "$(remote_load_cmd)" >/dev/null \
       || fail E_IMAGE "Could not load $IMAGE on $(whost "$i"). Check its disk space and $(rtc) access."
     there=$(tp4_image_ident "$i" "$IMAGE")
     [[ "$here" == "$there" ]] || fail E_IMAGE "$(whost "$i") still reports another image for $IMAGE (${there:0:12} against ${here:0:12})."

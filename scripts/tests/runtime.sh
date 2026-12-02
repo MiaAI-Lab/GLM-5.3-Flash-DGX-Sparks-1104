@@ -68,6 +68,10 @@ check 'wssh and wssh_n carry remote_ctr to the worker' \
   "grep -q 'pre=\$(remote_ctr)' scripts/nodes.sh && grep -q 'pre=\$(remote_ctr)' scripts/tp4.sh"
 check 'wssh and wssh_n re-add the newline command substitution strips (function body must not run into the word)' \
   "grep -q 'pre=\"\$(remote_ctr)\"' scripts/nodes.sh && grep -q 'pre=\"\$(remote_ctr)\"' scripts/tp4.sh"
+check 'remote_load_cmd keeps the runtime preamble and ends with ctr load' \
+  "CONTAINER_RT=podman CONTAINER_RT_SUDO=1 bash -c 'source \"$PWD/scripts/config.sh\"; remote_load_cmd' | grep -q 'export CONTAINER_RT=podman' && CONTAINER_RT=podman CONTAINER_RT_SUDO=1 bash -c 'source \"$PWD/scripts/config.sh\"; remote_load_cmd' | tail -1 | grep -qx 'ctr load'"
+check 'ship_image loads via remote_load_cmd (a bare ssh ctr load would hit containerd on the worker)' \
+  "grep -q 'remote_load_cmd' scripts/nodes.sh && grep -q 'remote_load_cmd' scripts/tp4.sh"
 
 # NFS volume options differ by runtime, and both match what the worker's volume inspect returns.
 nfs_words() { CONTAINER_RT="$1" bash -c "source \"$PWD/scripts/config.sh\"; source \"$PWD/scripts/nodes.sh\"; nfs_opts_words /mnt/model 10.0.0.1"; }

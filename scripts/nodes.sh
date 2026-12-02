@@ -219,16 +219,17 @@ image_ident() { local s; s=$(ctr image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/nul
 worker_image_ident() { local s; s=$(wssh ctr image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
 
 # ship_image: the worker runs the very image this Spark built. When its copy is missing or different, the image is
-# streamed over the link (rt_save | ssh ctr load — podman's save is given --format docker-archive so a worker still
-# on Docker can load it), which is why the pins are hashed into the tag.
+# streamed over the link (rt_save | ssh remote_load_cmd — podman's save is given --format docker-archive so a worker
+# still on Docker can load it; the remote_ctr preamble keeps the far-side `ctr` the same runtime), which is why the
+# pins are hashed into the tag.
 ship_image() {
   local here there
   if [[ "$DRY_RUN" == 1 ]]; then
     log "Compare the image on both Sparks by content; when $(worker_host)'s copy differs or is missing:"
     if [[ "$CONTAINER_RT" == podman ]]; then
-      plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$WORKER" ctr load
+      plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$WORKER" "$(rtc) load"
     else
-      plan "${RT[@]}" save "$IMAGE" '|' ssh "$WORKER" ctr load
+      plan "${RT[@]}" save "$IMAGE" '|' ssh "$WORKER" "$(rtc) load"
     fi
     return 0
   fi
@@ -241,7 +242,7 @@ ship_image() {
   fi
   log "Sending $IMAGE to $(worker_host) (its copy is ${there:0:12}); this takes a few minutes over the link."
   # shellcheck disable=SC2086
-  rt_save "$IMAGE" | ssh $SSH_OPTS -- "$WORKER" ctr load >/dev/null \
+  rt_save "$IMAGE" | ssh $SSH_OPTS -- "$WORKER" "$(remote_load_cmd)" >/dev/null \
     || fail E_IMAGE "Could not load $IMAGE on $(worker_host). Check its disk space and $(rtc) access."
   there=$(worker_image_ident "$IMAGE")
   [[ "$here" == "$there" ]] || fail E_IMAGE "$(worker_host) still reports another image for $IMAGE (${there:0:12} against ${here:0:12})."

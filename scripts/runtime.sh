@@ -49,6 +49,10 @@ runtime_env() { printf 'export CONTAINER_RT=%q CONTAINER_RT_SUDO=%q\n' "$CONTAIN
 # remote_ctr: the shell text that makes ctr and the helpers it needs mean the same thing on the worker (the ssh
 # wrappers prepend it, so a remote `ctr …` is the runtime-appropriate command).
 remote_ctr() { runtime_env; declare -f ctr rt_root rt_df rt_free_gb rt_needs_root rt_has_gpu; }
+# remote_load_cmd: the text that loads an image archive from stdin on a worker — the remote_ctr preamble plus
+# `ctr load`. A bare `ctr load` there would hit containerd's CLI, whose ctr has no `load` subcommand
+# ('No help topic for load'); the wrapper exists so no call site can forget the preamble.
+remote_load_cmd() { printf '%s\n' "$(remote_ctr)" 'ctr load'; }
 
 # rt_present: the runtime answers. rt_require: the same, as a boolean for an if.
 rt_present() {
