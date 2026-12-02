@@ -16,18 +16,26 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/memavail.sh"
 worker_host() { printf '%s' "${WORKER#*@}"; }
 
 # wssh <words...>: run a command on the worker. The words are quoted for the remote shell, so paths with spaces work;
-# $HOME is left for the remote shell to expand when a word is exactly that.
+# $HOME is left for the remote shell to expand when a word is exactly that. Every call carries the runtime settings
+# and ctr's definition (remote_ctr), so a remote `ctr …` means the same runtime there — CONTAINER_RT and
+# CONTAINER_RT_SUDO are exported, and the rank containers run over the same runtime as this script.
 wssh() {
-  local a remote=''
+  local a remote='' pre
+  # command substitution strips trailing newlines; without one, a function body would run into the next word
+  pre="$(remote_ctr)"$'\n'
   for a in "$@"; do
     case "$a" in '$HOME'|'$HOME'/*) remote+=" \"$a\"" ;; *) remote+=" $(printf '%q' "$a")" ;; esac
   done
   # shellcheck disable=SC2086
-  ssh $SSH_OPTS -- "$WORKER" "$remote"
+  ssh $SSH_OPTS -- "$WORKER" "$pre$remote"
 }
 # wsh <script text>: run a snippet on the worker's bash (for a loop or a sent function definition).
-# shellcheck disable=SC2086
-wsh() { ssh $SSH_OPTS -- "$WORKER" bash -s <<< "$1"; }
+wsh() {
+  local s
+  s=$(remote_ctr)$'\n'"$1"
+  # shellcheck disable=SC2086
+  ssh $SSH_OPTS -- "$WORKER" bash -s <<< "$s"
+}
 # wfn <function names...> -- <call text>: send those function definitions and run <call text> on the worker.
 wfn() {
   local -a names=()
@@ -207,16 +215,22 @@ nccl_env_args() {
 # containerd image stores: .Id is the config digest under one and the manifest digest under the other, so it would
 # never match across a mixed pair. The template holds no spaces: it passes through ssh, which re-splits arguments.
 IMAGE_IDENT='{{.RootFS.Layers}}{{.Config.Env}}{{.Config.Entrypoint}}{{.Config.Cmd}}{{.Config.WorkingDir}}'
-image_ident() { local s; s=$(docker image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
-worker_image_ident() { local s; s=$(wssh docker image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
+image_ident() { local s; s=$(ctr image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
+worker_image_ident() { local s; s=$(wssh ctr image inspect -f "$IMAGE_IDENT" "$1" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
 
 # ship_image: the worker runs the very image this Spark built. When its copy is missing or different, the image is
-# streamed over the link (docker save | ssh docker load), which is why the pins are hashed into the tag.
+# streamed over the link (rt_save | ssh remote_load_cmd — podman's save is given --format docker-archive so a worker
+# still on Docker can load it; the remote_ctr preamble keeps the far-side `ctr` the same runtime), which is why the
+# pins are hashed into the tag.
 ship_image() {
   local here there
   if [[ "$DRY_RUN" == 1 ]]; then
     log "Compare the image on both Sparks by content; when $(worker_host)'s copy differs or is missing:"
-    plan docker save "$IMAGE" '|' ssh "$WORKER" docker load
+    if [[ "$CONTAINER_RT" == podman ]]; then
+      plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$WORKER" "$(rtc) load"
+    else
+      plan "${RT[@]}" save "$IMAGE" '|' ssh "$WORKER" "$(rtc) load"
+    fi
     return 0
   fi
   here=$(image_ident "$IMAGE")
@@ -228,8 +242,8 @@ ship_image() {
   fi
   log "Sending $IMAGE to $(worker_host) (its copy is ${there:0:12}); this takes a few minutes over the link."
   # shellcheck disable=SC2086
-  docker save "$IMAGE" | ssh $SSH_OPTS -- "$WORKER" docker load >/dev/null \
-    || fail E_IMAGE "Could not load $IMAGE on $(worker_host). Check its disk space and Docker access."
+  rt_save "$IMAGE" | ssh $SSH_OPTS -- "$WORKER" "$(remote_load_cmd)" >/dev/null \
+    || fail E_IMAGE "Could not load $IMAGE on $(worker_host). Check its disk space and $(rtc) access."
   there=$(worker_image_ident "$IMAGE")
   [[ "$here" == "$there" ]] || fail E_IMAGE "$(worker_host) still reports another image for $IMAGE (${there:0:12} against ${here:0:12})."
   log "[I_IMAGE] $(worker_host) now runs this image ($IMAGE, ${here:0:12})."
@@ -238,7 +252,7 @@ ship_image() {
 # --- the worker's memory, disk and weights ---------------------------------------------------------------------------
 # The worker's available memory, counted as the engine counts it (memavail.sh's rule, sent over ssh).
 worker_avail_gib() { wfn mem_counting mem_avail_gb -- 'mem_avail_gb' 2>/dev/null | awk '{print $1}'; }
-worker_free_gib() { wssh df -Pk -- "$1" 2>/dev/null | awk 'END {printf "%d\n", $4 / 1048576}'; }
+worker_free_gib() { wfn rt_free_gb -- "rt_free_gb $(printf '%q' "$1")" 2>/dev/null | head -n1; }
 
 # worker_weights_ready <dir> <revision>: the worker holds that checkpoint at that revision (the marker this recipe
 # writes), or, for a local checkpoint with no marker, at least a config.json and shards.
@@ -277,28 +291,42 @@ send_dir() {
     || fail E_WEIGHTS "Could not send the $what to $(worker_host). Check its disk space and the link."
 }
 
+# nfs_opts_words <path> <server>: the volume-creation options, one shell-safe word each, by runtime. Docker's local
+# volume driver wants `device=:/path` and resolves the server from `o=addr=<server>,…`; podman hands `device` to
+# mount.nfs, so it must be `device=<server>:/path` and the server needs no addr in `o` (NFS_OPTS already carries
+# nfsvers=4.2,ro,…). A volume created by the other runtime is refused by nfs_volume, not silently reused.
+nfs_opts_words() {
+  local path=$1 server=$2
+  if [[ "$CONTAINER_RT" == podman ]]; then
+    printf '%s\n%s\n%s\n' 'type=nfs' "device=$server:$path" "o=$NFS_OPTS"
+  else
+    printf '%s\n%s\n%s\n' 'type=nfs' "device=:$path" "o=addr=$server,$NFS_OPTS"
+  fi
+}
 # nfs_volume <worker volume> <exported path> <container path>: a read-only NFS volume on the worker for one directory,
 # created when it is missing and refused when it points somewhere else.
 nfs_volume() {
-  local vol=$1 path=$2 at=$3 server=${NFS_SERVER:-$LINK_SELF} have
+  local vol=$1 path=$2 at=$3 server=${NFS_SERVER:-$LINK_SELF} have want_dev want_o
+  local -a opts=()
   [[ -n "$server" ]] || fail E_WEIGHTS 'NFS_SERVER is empty and the link address is unknown: set NFS_SERVER to this Spark'"'"'s address on the link.'
+  mapfile -t opts < <(nfs_opts_words "$path" "$server")
+  if [[ "$CONTAINER_RT" == podman ]]; then want_dev="$server:$path"; want_o="$NFS_OPTS"
+  else want_dev=":$path"; want_o="addr=$server,$NFS_OPTS"; fi
   if [[ "$DRY_RUN" == 1 ]]; then
-    plan ssh "$WORKER" docker volume create --driver local --opt type=nfs --opt "device=:$path" \
-      --opt "o=addr=$server,$NFS_OPTS" "$vol"
+    plan ssh "$WORKER" "${RT[@]}" volume create --driver local --opt "${opts[@]}" "$vol"
     WORKER_MOUNTS+=(-v "$vol:$at:ro")
     return 0
   fi
-  have=$(wssh docker volume inspect -f '{{index .Options "device"}} {{index .Options "o"}}' "$vol" 2>/dev/null || true)
+  have=$(wssh ctr volume inspect -f '{{index .Options "device"}} {{index .Options "o"}}' "$vol" 2>/dev/null || true)
   if [[ -z "$have" ]]; then
-    wssh docker volume create --driver local --opt type=nfs --opt "device=:$path" \
-      --opt "o=addr=$server,$NFS_OPTS" "$vol" >/dev/null \
-      || fail E_WEIGHTS "Could not create the Docker volume $vol on $(worker_host)."
-  elif [[ "${have%% *}" != ":$path" || "$have" != *"addr=$server,"* ]]; then
-    fail E_WEIGHTS "$(worker_host)'s Docker volume $vol is ${have%% *} from ${have#* }, not :$path from $server. Remove it there (docker volume rm $vol), or set NFS_MODEL_VOLUME / NFS_DFLASH2_VOLUME / NFS_SERVER."
+    wssh "${RT[@]}" volume create --driver local --opt "${opts[@]}" "$vol" >/dev/null \
+      || fail E_WEIGHTS "Could not create the $CONTAINER_RT volume $vol on $(worker_host)."
+  elif [[ "${have%% *}" != "$want_dev" || "${have#* }" != "$want_o" ]]; then
+    fail E_WEIGHTS "$(worker_host)'s $CONTAINER_RT volume $vol is ${have%% *} from ${have#* }, not $want_dev from $want_o. Remove it there ($(rtc) volume rm $vol), or set NFS_MODEL_VOLUME / NFS_DFLASH2_VOLUME / NFS_SERVER."
   fi
   # A mount only proves itself when something reads it: an export that does not reach the worker hangs or refuses here,
   # before the ranks are started and a hard mount can wedge a load.
-  wssh docker run --rm --network host -v "$vol:/w:ro" --entrypoint /bin/sh "$IMAGE" -c 'test -f /w/config.json' \
+  wssh ctr run --rm --network host -v "$vol:/w:ro" --entrypoint /bin/sh "$IMAGE" -c 'test -f /w/config.json' \
     >/dev/null 2>&1 || fail E_WEIGHTS "$(worker_host) cannot read $path over NFS from $server (volume $vol). Export it to $(worker_host)'s link address, read-only, and run: sudo exportfs -ra. On this Spark: 'echo \"$path ${LINK_PEER:-<worker link address>}(ro,no_subtree_check,all_squash,anonuid=$(id -u),anongid=$(id -g))\" | sudo tee -a /etc/exports && sudo systemctl enable --now nfs-server && sudo exportfs -ra'."
   log "[I_WEIGHTS] $(worker_host) reads $at over NFS from $server:$path (volume $vol)."
   WORKER_MOUNTS+=(-v "$vol:$at:ro")

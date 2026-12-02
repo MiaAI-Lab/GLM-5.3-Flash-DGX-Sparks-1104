@@ -21,17 +21,24 @@ wvar() { if (( $2 == 1 )); then printf '%s' "$1"; else printf '%s%s' "$1" "$2"; 
 wtarget() { local v; v=$(wvar WORKER "$1"); printf '%s' "${!v}"; }
 whost() { local t; t=$(wtarget "$1"); printf '%s' "${t#*@}"; }
 # wssh_n <rank> <words...>: a command on worker <rank>'s host, the words quoted for its shell ($HOME left to it).
+# Every call carries the runtime settings and ctr's definition (remote_ctr), so a remote `ctr …` (and the rt_
+# helpers) mean the same runtime there as here.
 wssh_n() {
-  local i=$1 a remote=''
+  local i=$1 a remote='' pre
+  pre="$(remote_ctr)"$'\n'
   shift
   for a in "$@"; do
     case "$a" in '$HOME'|'$HOME'/*) remote+=" \"$a\"" ;; *) remote+=" $(printf '%q' "$a")" ;; esac
   done
   # shellcheck disable=SC2086
-  ssh $SSH_OPTS -- "$(wtarget "$i")" "$remote"
+  ssh $SSH_OPTS -- "$(wtarget "$i")" "$pre$remote"
 }
-# shellcheck disable=SC2086
-wsh_n() { ssh $SSH_OPTS -- "$(wtarget "$1")" bash -s <<< "$2"; }
+wsh_n() {
+  local s
+  s=$(remote_ctr)$'\n'"$2"
+  # shellcheck disable=SC2086
+  ssh $SSH_OPTS -- "$(wtarget "$1")" bash -s <<< "$s"
+}
 wfn_n() {
   local i=$1
   shift
@@ -44,14 +51,7 @@ wfn_n() {
 # Filled by tp4_probe_workers: each worker's home (its cache and state live under it: the workers may be other logins
 # than this Spark's), uid:gid and host name.
 declare -a WORKER_HOME=() WORKER_UG=() WORKER_NAME=() WORKER_CACHE=() WORKER_STATE=()
-tp4_nvidia_ready() {
-  local runtimes
-  runtimes=$(wssh_n "$1" docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
-  [[ "$runtimes" != *'"nvidia"'* ]] || return 0
-  wssh_n "$1" test -x /usr/bin/nvidia-container-runtime-hook >/dev/null 2>&1 && return 0
-  wssh_n "$1" test -x /usr/bin/nvidia-ctk >/dev/null 2>&1 && return 0
-  return 1
-}
+tp4_nvidia_ready() { wssh_n "$1" rt_has_gpu; }
 tp4_probe_workers() {
   local i out m ug home name
   for i in $(worker_ids); do
@@ -60,11 +60,11 @@ tp4_probe_workers() {
     read -r m ug home name <<< "$out"
     [[ "$m" == aarch64 ]] || fail E_WORKER "$(whost "$i") reports $m, not aarch64: every rank runs the same aarch64 image."
     [[ "$home" == /* ]] || fail E_WORKER "Could not read the login's home on $(whost "$i")."
-    wssh_n "$i" docker info >/dev/null 2>&1 || fail E_WORKER "$(whost "$i") cannot talk to Docker (is the login there in the docker group?)."
-    tp4_nvidia_ready "$i" || fail E_WORKER "$(whost "$i") cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
+    wssh_n "$i" ctr info >/dev/null 2>&1 || fail E_WORKER "$(whost "$i") cannot talk to $(rtc) (is your login there permitted to run it?)."
+    tp4_nvidia_ready "$i" || fail E_WORKER "$(whost "$i") cannot give a container the GPU: no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
     WORKER_HOME[i]=$home; WORKER_UG[i]=$ug; WORKER_NAME[i]=$name
     WORKER_CACHE[i]="$home/.cache/aevonix-glm53/zig-home"; WORKER_STATE[i]="${WORKER_CACHE[i]}/state"
-    log "[I_WORKER] rank $i: $name ($(whost "$i")) reachable over ssh, aarch64, Docker with the NVIDIA runtime."
+    log "[I_WORKER] rank $i: $name ($(whost "$i")) reachable over ssh, aarch64, $(rtc) with GPU passthrough."
   done
 }
 # The user the ranks run as on worker i: the worker's own login when CONTAINER_USER is this Spark's login (the default),
@@ -94,9 +94,9 @@ tp4_worker_memory() {
 tp4_worker_disk() {
   local i root free
   for i in $(worker_ids); do
-    if wssh_n "$i" docker image inspect "$IMAGE" >/dev/null 2>&1; then continue; fi
-    root=$(wssh_n "$i" docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
-    free=$(wssh_n "$i" df -Pk -- "$root" 2>/dev/null | awk 'END {printf "%d\n", $4 / 1048576}')
+    if wssh_n "$i" ctr image inspect "$IMAGE" >/dev/null 2>&1; then continue; fi
+    root=$(wssh_n "$i" rt_root 2>/dev/null || echo /var/lib/containers/storage)
+    free=$(wssh_n "$i" rt_free_gb "$root")
     [[ "$free" =~ ^[0-9]+$ ]] || { warn W_DISK "Cannot read $(whost "$i")'s free disk space; the start goes on."; continue; }
     (( free >= IMAGE_FREE_GIB )) || fail E_DISK "$(whost "$i") needs about $IMAGE_FREE_GIB GiB free for the image; it has $free GiB on $root."
     log "[I_DISK] $(whost "$i") has $free GiB free for the image."
@@ -104,14 +104,20 @@ tp4_worker_disk() {
 }
 
 # --- the image on every Spark --------------------------------------------------------------------------------------------
-tp4_image_ident() { local s; s=$(wssh_n "$1" docker image inspect -f "$IMAGE_IDENT" "$2" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
+tp4_image_ident() { local s; s=$(wssh_n "$1" ctr image inspect -f "$IMAGE_IDENT" "$2" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
 # Every worker runs the very image this Spark holds; a missing or different copy is streamed there (docker save | ssh
-# docker load), the Spark across the ring through a neighbour.
+# remote_load_cmd), the Spark across the ring through a neighbour.
 tp4_ship_image() {
   local i here there
   if [[ "$DRY_RUN" == 1 ]]; then
     log 'Compare the image on every Spark by content; where a worker'"'"'s copy differs or is missing:'
-    for i in $(worker_ids); do plan docker save "$IMAGE" '|' ssh "$(wtarget "$i")" docker load; done
+    for i in $(worker_ids); do
+      if [[ "$CONTAINER_RT" == podman ]]; then
+        plan "${RT[@]}" save --format docker-archive "$IMAGE" '|' ssh "$(wtarget "$i")" "$(rtc) load"
+      else
+        plan "${RT[@]}" save "$IMAGE" '|' ssh "$(wtarget "$i")" "$(rtc) load"
+      fi
+    done
     return 0
   fi
   here=$(image_ident "$IMAGE")
@@ -121,8 +127,8 @@ tp4_ship_image() {
     if [[ "$here" == "$there" ]]; then log "[I_IMAGE] $(whost "$i") already runs this image ($IMAGE, ${here:0:12})."; continue; fi
     log "Sending $IMAGE to $(whost "$i") (its copy is ${there:0:12}); this takes a few minutes."
     # shellcheck disable=SC2086
-    docker save "$IMAGE" | ssh $SSH_OPTS -o Compression=no -- "$(wtarget "$i")" docker load >/dev/null \
-      || fail E_IMAGE "Could not load $IMAGE on $(whost "$i"). Check its disk space and Docker access."
+    rt_save "$IMAGE" | ssh $SSH_OPTS -o Compression=no -- "$(wtarget "$i")" "$(remote_load_cmd)" >/dev/null \
+      || fail E_IMAGE "Could not load $IMAGE on $(whost "$i"). Check its disk space and $(rtc) access."
     there=$(tp4_image_ident "$i" "$IMAGE")
     [[ "$here" == "$there" ]] || fail E_IMAGE "$(whost "$i") still reports another image for $IMAGE (${there:0:12} against ${here:0:12})."
     log "[I_IMAGE] $(whost "$i") now runs this image ($IMAGE, ${here:0:12})."
@@ -400,23 +406,27 @@ tp4_rank_env() {
 tp4_nfs_server() { local v="NFS_SERVER$1"; printf '%s' "${!v:-${NFS_SERVER:-${LINK_HEAD_ADDR[$1]}}}"; }
 # tp4_nfs_volume <rank> <volume> <exported path> <container path>: a read-only NFS volume on that worker, created when
 # missing and refused when it points somewhere else; proven by a read before any rank starts (a hard mount that does
-# not reach the server would wedge a load).
+# not reach the server would wedge a load). The volume options differ by runtime (scripts/runtime.sh, nfs_opts_words).
 tp4_nfs_volume() {
-  local i=$1 vol=$2 path=$3 at=$4 server have
+  local i=$1 vol=$2 path=$3 at=$4 server have want_dev want_o
+  local -a opts=()
   server=$(tp4_nfs_server "$i")
   [[ -n "$server" ]] || fail E_WEIGHTS "No NFS server address for rank $i: set NFS_SERVER$i to this Spark's address as $(whost "$i") reaches it."
+  mapfile -t opts < <(nfs_opts_words "$path" "$server")
+  if [[ "$CONTAINER_RT" == podman ]]; then want_dev="$server:$path"; want_o="$NFS_OPTS"
+  else want_dev=":$path"; want_o="addr=$server,$NFS_OPTS"; fi
   if [[ "$DRY_RUN" == 1 ]]; then
-    plan ssh "$(wtarget "$i")" docker volume create --driver local --opt type=nfs --opt "device=:$path" --opt "o=addr=$server,$NFS_OPTS" "$vol"
+    plan ssh "$(wtarget "$i")" "${RT[@]}" volume create --driver local --opt "${opts[@]}" "$vol"
     return 0
   fi
-  have=$(wssh_n "$i" docker volume inspect -f '{{index .Options "device"}} {{index .Options "o"}}' "$vol" 2>/dev/null || true)
+  have=$(wssh_n "$i" ctr volume inspect -f '{{index .Options "device"}} {{index .Options "o"}}' "$vol" 2>/dev/null || true)
   if [[ -z "$have" ]]; then
-    wssh_n "$i" docker volume create --driver local --opt type=nfs --opt "device=:$path" --opt "o=addr=$server,$NFS_OPTS" "$vol" >/dev/null \
-      || fail E_WEIGHTS "Could not create the Docker volume $vol on $(whost "$i")."
-  elif [[ "${have%% *}" != ":$path" || "$have" != *"addr=$server,"* ]]; then
-    fail E_WEIGHTS "$(whost "$i")'s Docker volume $vol is ${have%% *} from ${have#* }, not :$path from $server. Remove it there (docker volume rm $vol), or set NFS_MODEL_VOLUME / NFS_DFLASH2_VOLUME / NFS_SERVER$i."
+    wssh_n "$i" "${RT[@]}" volume create --driver local --opt "${opts[@]}" "$vol" >/dev/null \
+      || fail E_WEIGHTS "Could not create the $CONTAINER_RT volume $vol on $(whost "$i")."
+  elif [[ "${have%% *}" != "$want_dev" || "${have#* }" != "$want_o" ]]; then
+    fail E_WEIGHTS "$(whost "$i")'s $CONTAINER_RT volume $vol is ${have%% *} from ${have#* }, not $want_dev from $want_o. Remove it there ($(rtc) volume rm $vol), or set NFS_MODEL_VOLUME / NFS_DFLASH2_VOLUME / NFS_SERVER$i."
   fi
-  wssh_n "$i" docker run --rm --network host -v "$vol:/w:ro" --entrypoint /bin/sh "$IMAGE" -c 'test -f /w/config.json' >/dev/null 2>&1 \
+  wssh_n "$i" ctr run --rm --network host -v "$vol:/w:ro" --entrypoint /bin/sh "$IMAGE" -c 'test -f /w/config.json' >/dev/null 2>&1 \
     || fail E_WEIGHTS "$(whost "$i") cannot read $path over NFS from $server (volume $vol). The NFS server on this Spark must export that path, read-only, to $(whost "$i")'s address on its route here (${LINK_WORKER_ADDR[i]:-its link address}); see README \"4 Sparks\"."
   log "[I_WEIGHTS] rank $i ($(whost "$i")) reads $at over NFS from $server:$path (volume $vol)."
 }
@@ -473,8 +483,8 @@ tp4_worker_mounts() {
 tp4_collect_logs() {
   local i
   [[ -n "${RUN_LOG_DIR:-}" && -d "$RUN_LOG_DIR" ]] || return 0
-  docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
-  for i in $(worker_ids); do wssh_n "$i" docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || true; done
+  ctr logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
+  for i in $(worker_ids); do wssh_n "$i" ctr logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || true; done
 }
 # Every Spark's weights, KV pool and everything else it runs share one pool, and a box driven into reclaim can stop
 # answering long before the OOM killer picks a victim. The guard samples this Spark every tick and one worker a tick
@@ -490,7 +500,7 @@ tp4_start_memguard() {
     declare -a under=(0 0 0 0) sample=('' '' '' '')
     tick=0
     while sleep "$MEMGUARD_INTERVAL_S"; do
-      [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
+      [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
       sample[0]=$(mem_avail_gb | awk '{print $1}')
       w=$(( tick % 3 + 1 )); sample[w]=$(tp4_worker_avail_gib "$w" || true)
       tick=$(( tick + 1 ))

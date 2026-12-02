@@ -104,8 +104,9 @@ time. At equal dense width the engine is at parity with the v1.0.7 build's prefi
 
 - **Two DGX Sparks** (GB10, 128 GB, CUDA 13 driver) cabled to each other on their ConnectX-7 ports, with IPv4
   addresses on one subnet. One cable is two netdevs and two RDMA devices (the port's two PCIe links); both are used.
-- Key-based ssh from this Spark to the worker; your login in `docker` on both; Docker with the NVIDIA Container
-  Toolkit and BuildKit; `rdma-core` (without it every exchange stays on NCCL, more slowly).
+- Key-based ssh from this Spark to the worker; your login in `docker` on both (or `CONTAINER_RT=podman
+  CONTAINER_RT_SUDO=1` with `sudo -n`; see [docs/PODMAN.md](docs/PODMAN.md)); the runtime with the NVIDIA
+  Container Toolkit and BuildKit; `rdma-core` (without it every exchange stays on NCCL, more slowly).
 - `curl`, `python3`, `flock`, `tar`, `gzip`, `sha256sum`, `nvidia-smi`, `ssh`, `rsync`, `ip`, `awk`; `hf` for downloads.
 - The checkpoint `Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold@76c0b517` (about 164 GiB, downloaded when missing);
   both Sparks read every shard, so the worker gets it over the link (`WORKER_WEIGHTS=rsync`) or by NFS. The default
@@ -114,10 +115,12 @@ time. At equal dense width the engine is at parity with the v1.0.7 build's prefi
 
 ## How it starts
 
-1. **Checks** on both Sparks: Linux aarch64, Docker, the NVIDIA runtime, a GB10, memory as the engine counts it
+1. **Checks** on both Sparks: Linux aarch64, the container runtime (`docker` by default; `CONTAINER_RT=podman
+   CONTAINER_RT_SUDO=1` for rootful podman), the NVIDIA runtime, a GB10, memory as the engine counts it
    (`scripts/memavail.sh`), disk, the ports.
-2. **Image**: `docker build` tagged `tensorfold-glm53-spark:<hash>` over the Dockerfile, the patches and the pins;
-   skipped when that label exists; the worker gets the same image by content over the link.
+2. **Image**: `docker build` (or `podman build --network host`) tagged `tensorfold-glm53-spark:<hash>` over the
+   Dockerfile, the patches and the pins; skipped when that label exists; the worker gets the same image by content
+   over the link.
 3. **Weights**: downloaded when missing, placed on the worker by `WORKER_WEIGHTS`; both ranks mount `/model` and
    `/dflash2`, so their startup fingerprints agree.
 4. **The link**: the route to the worker gives the netdev, sysfs the port's RDMA devices and the RoCE v2 GID holding
@@ -129,6 +132,15 @@ time. At equal dense width the engine is at parity with the v1.0.7 build's prefi
 
 Every rank carries the recipe's `TF_*`/`TENSORFOLD_*`/`NCCL_*` settings; any other such variable you export reaches
 both ranks by name (`TENSORFOLD_API_KEY` included, never printed).
+
+### Docker or podman
+
+The recipe never names a runtime: `scripts/runtime.sh` resolves `CONTAINER_RT` (default `docker`, podman with
+`CONTAINER_RT_SUDO=1` for rootful) into `ctr`/`RT`, and the ssh wrappers send the same resolution to the worker.
+The differences are exactly six — the build network, the image archive format, `--shm-size` next to `--ipc=host`,
+the NFS volume option spelling, the image-store path and the privilege it is read with, and mount sources existing
+before `-v` — each handled where it bites, with `scripts/tests/runtime.sh` keeping it that way. See
+[docs/PODMAN.md](docs/PODMAN.md) for the settings, why rootful podman is required, and how to verify a port.
 
 ### Prefill beside decoding
 

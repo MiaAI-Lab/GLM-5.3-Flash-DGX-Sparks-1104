@@ -218,7 +218,7 @@ build_env_args() {
   # THINK_OFF_SPLIT: engine patch 0121 moves a thinking-off draft closed by </think> into reasoning_content
   [[ "$THINK_OFF_SPLIT" == 0 ]] || ENV_ARGS+=(-e "TF_THINK_OFF_SPLIT=$THINK_OFF_SPLIT")
   # Variables you exported yourself. Rank 0 takes them by name, so no value is printed or put on a command line.
-  # Rank 1 cannot: `docker run -e KEY` on the worker would read the worker's environment, where they are not set, and
+  # Rank 1 cannot: `ctr run -e KEY` on the worker would read the worker's environment, where they are not set, and
   # the two ranks would then serve with different settings. Their values go to the worker in an env file instead
   # (over the ssh channel, mode 600), which keeps them off the remote command line too.
   PASS_ENV=()
@@ -258,9 +258,13 @@ rank_env_args() {
 }
 
 # Every container gets the GPU, the host network (NCCL_COMM_ID is a host address), the RDMA devices and the locked
-# memory the RoCE region and NCCL's IB transport need.
-RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --cap-add IPC_LOCK
+# memory the RoCE region and NCCL's IB transport need. --shm-size is a Docker-only partner to --ipc=host: podman
+# refuses the pair, and host IPC already gives the host's /dev/shm, so it is left out there. CGROUP_PARENT (e.g.
+# tensorfold.slice) is passed when the stack's service defines it; both runtimes take --cgroup-parent.
+RUN_ARGS=(--gpus all --ipc=host --network host --cap-add IPC_LOCK
           --ulimit memlock=-1 --ulimit stack=67108864)
+[[ "$CONTAINER_RT" == podman ]] || RUN_ARGS+=(--shm-size 16g)
+[[ -z "$CGROUP_PARENT" ]] || RUN_ARGS+=(--cgroup-parent "$CGROUP_PARENT")
 [[ ! -e /dev/infiniband ]] || RUN_ARGS+=(--device /dev/infiniband)
 
 # The ranks' command lines, as each Spark starts them.
@@ -284,8 +288,8 @@ show_ranks() {
 # engine itself. collect_logs copies both ranks' output into the run directory, for the fit parser and the archive.
 collect_logs() {
   [[ -n "${RUN_LOG_DIR:-}" && -d "$RUN_LOG_DIR" ]] || return 0
-  docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
-  wssh docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || true
+  ctr logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
+  wssh ctr logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || true
 }
 
 # --- the memory guard ------------------------------------------------------------------------------------------------
@@ -307,7 +311,7 @@ start_memguard() {
     # The worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
     every=$(( 10 / MEMGUARD_INTERVAL_S )); (( every > 0 )) || every=1
     while sleep "$MEMGUARD_INTERVAL_S"; do
-      [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
+      [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
       here=$(mem_avail_gb | awk '{print $1}')
       if (( tick % every == 0 )); then there=$(worker_avail_gib || true); fi
       tick=$(( tick + 1 ))
@@ -392,7 +396,7 @@ launch() {
     [[ "$a" == *=* ]] && worker_env+=(-e "$a")
   done
   [[ -z "$WORKER_ENV_FILE" ]] || worker_env+=(--env-file "$WORKER_ENV_FILE")
-  wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
+  wcmd=("${RT[@]}" run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${worker_user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}"
     "${WORKER_MOUNTS[@]}" -v "$WORKER_CACHE_DIR:/state")
   [[ -z "$TEMPLATE_FILE" ]] || wcmd+=(-v "$WORKER_TEMPLATE:/templates/chat_template.jinja:ro")
@@ -411,7 +415,7 @@ launch() {
   [[ "$DRAFTER" != dflash2 ]] || mounts+=(-v "$DFLASH2_DIR:/dflash2:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
   mounts+=(-v "$CACHE_DIR:/state")
-  cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
+  cmd=("${RT[@]}" run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
     --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then log 'Here:'; plan "${cmd[@]}"; return 0; fi
@@ -425,23 +429,23 @@ stop_both() {
   # spark4 wedged on 2026-11-03. stop.sh escalates stop -> kill and verifies both ranks are gone;
   # a nonzero status here means a rank is still there and a human must look before anything starts.
   GLM_STOP_LOCK_HELD=1 MEMGUARD=0 "$REPO_ROOT/stop.sh" >/dev/null 2>&1 \
-    || fail E_STOP 'The ranks would not stop (stop, then kill, both verified absent). Clean up by hand: docker ps on both Sparks.'
+    || fail E_STOP "The ranks would not stop (stop, then kill, both verified absent). Clean up by hand: $(rtc) ps on both Sparks."
 }
 
 stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_follower:-}" 2>/dev/null || true; trap - EXIT; }
 # 0 once /health answers (rank 0 listens only after every rank loaded and agreed); 1 when a container stopped.
 wait_ready() {
   local started=$SECONDS heartbeat=$SECONDS
-  docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
+  ctr logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
   log_follower=$!
   trap stop_follower EXIT
   until curl --fail --silent --max-time 5 "$URL/health" >/dev/null 2>&1; do
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
+    if [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
       stop_follower; return 1
     fi
     # The worker is asked every sixth turn (about 30 s): rank 0 stops by itself when its follower goes, so this only
     # has to notice a rank 1 that never came up at all.
-    if (( (SECONDS - started) % 30 < 5 )) && ! wssh docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
+    if (( (SECONDS - started) % 30 < 5 )) && ! wssh ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
       stop_follower
       warn W_RANK "Rank 1 on $(worker_host) is no longer running."
       return 1
@@ -573,10 +577,10 @@ printf '\n%s\n%s at once | context %s (%s)\n%s dense, %s head, %s KV | %s drafts
   "$MODEL_DESC" "$PARALLEL" "$CTX" "$CTX_NOTE" "$DENSE" "$HEAD" "$KV$([[ "$KV_PAGES" != on ]] || echo ' (one shared page pool; context = one request'"'"'s cap)')" \
   "$DRAFTER" "$VISION" "$MEMORY_RESERVE_GIB" "$PORT" "$(worker_host)" "$ROCE"
 
-step 1 'Check both Sparks: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports'
+step 1 "Check both Sparks: Linux aarch64, $(rtc), the NVIDIA runtime, memory, disk and ports"
 if [[ "$DRY_RUN" == 1 ]]; then
   log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The link below is probed read-only.'
-  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on $(worker_host) over ssh; a GB10 on each;"
+  log "Check Linux aarch64, $(rtc) access and the NVIDIA runtime here and on $(worker_host) over ssh; a GB10 on each;"
   log "$MIN_AVAIL_GIB GiB available on each (MemAvailable plus parked pages, as the engine counts it); disk for what is missing;"
   log "port $PORT on $HOST and $NCCL_PORT-$((NCCL_PORT + 1)) on this Spark's link address. Refuse if another start or stop holds $STATE_DIR/start.lock."
   if [[ "$MODE" == restart ]]; then DRY_RUN=1 "$REPO_ROOT/stop.sh"; fi
@@ -585,11 +589,11 @@ else
   mkdir -p "$STATE_DIR"
   exec 8>"$STATE_DIR/start.lock"
   flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
-  running=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)
+  running=$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)
   if [[ "$running" == true && "$MODE" == start ]]; then
     log "$CONTAINER_NAME is already running. Endpoint: $URL/v1"
     log 'Use ./start.sh restart to apply changed settings, or ./stop.sh to stop it.'
-    RUN_LOG_DIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME")
+    RUN_LOG_DIR=$(ctr inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME")
     [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
     [[ -d "$RUN_LOG_DIR" ]] || fail E_LOG 'The running container has no accessible log directory. Inspect its mounts.'
     detect_link
@@ -598,7 +602,7 @@ else
     exit 0
   fi
   # Settings are validated before an existing server is stopped; its logs are archived first.
-  if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+  if ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || wssh ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
     GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop.sh"
   fi
   check_gpu

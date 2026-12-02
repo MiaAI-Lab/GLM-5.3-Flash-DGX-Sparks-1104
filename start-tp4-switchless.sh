@@ -267,8 +267,10 @@ write_worker_env() {
     || fail E_START "Could not place the environment file on $(whost "$i")."
 }
 
-RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --cap-add IPC_LOCK
+RUN_ARGS=(--gpus all --ipc=host --network host --cap-add IPC_LOCK
           --ulimit memlock=-1 --ulimit stack=67108864)
+[[ "$CONTAINER_RT" == podman ]] || RUN_ARGS+=(--shm-size 16g)
+[[ -z "$CGROUP_PARENT" ]] || RUN_ARGS+=(--cgroup-parent "$CGROUP_PARENT")
 [[ ! -e /dev/infiniband ]] || RUN_ARGS+=(--device /dev/infiniband)
 
 show_ranks() {
@@ -315,7 +317,7 @@ launch() {
     done
     [[ -z "$WENV_FILE" ]] || worker_env+=(--env-file "$WENV_FILE")
     user_args=(); [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$(tp4_container_user "$i")")
-    wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
+    wcmd=("${RT[@]}" run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
       --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}" "${WMOUNTS[@]}"
       --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
     if [[ "$DRY_RUN" == 1 ]]; then log "On $(whost "$i"), over ssh:"; plan "${wcmd[@]}"; continue; fi
@@ -328,7 +330,7 @@ launch() {
   [[ "$DRAFTER" != dflash2 ]] || mounts+=(-v "$DFLASH2_DIR:/dflash2:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
   mounts+=(-v "$CACHE_DIR:/state" "${RANK_MOUNTS[@]}")
-  cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
+  cmd=("${RT[@]}" run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
     --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then log 'Here:'; plan "${cmd[@]}"; return 0; fi
@@ -339,23 +341,23 @@ launch() {
 # Every container down, rank 0 first so it ends the followers' steps; used between fit attempts and on failure.
 stop_all() {
   GLM_STOP_LOCK_HELD=1 MEMGUARD=0 "$REPO_ROOT/stop-tp4.sh" >/dev/null 2>&1 \
-    || fail E_STOP 'The ranks would not stop (stop, then kill, verified absent). Clean up by hand: docker ps on every Spark.'
+    || fail E_STOP "The ranks would not stop (stop, then kill, verified absent). Clean up by hand: $(rtc) ps on every Spark."
 }
 
 stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_follower:-}" 2>/dev/null || true; trap - EXIT; }
 # 0 once /health answers (rank 0 listens only after every rank loaded and agreed); 1 when a container stopped.
 wait_ready() {
   local started=$SECONDS heartbeat=$SECONDS i
-  docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- &
+  ctr logs --follow --tail 5 "$CONTAINER_NAME" 8>&- &
   log_follower=$!
   trap stop_follower EXIT
   until curl --fail --silent --max-time 5 "$URL/health" >/dev/null 2>&1; do
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
+    if [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
       stop_follower; return 1
     fi
     if (( (SECONDS - started) % 30 < 5 )); then
       for i in $(worker_ids); do
-        if ! wssh_n "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
+        if ! wssh_n "$i" ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
           stop_follower
           warn W_RANK "Rank $i on $(whost "$i") is no longer running."
           return 1
@@ -455,29 +457,33 @@ printf '\n%s\n%s at once | context %s (%s)\n%s dense, %s head, %s KV | %s drafts
   "$MODEL_DESC" "$PARALLEL" "$CTX" "$CTX_NOTE" "$DENSE" "$HEAD" "$KV$([[ "$KV_PAGES" != on ]] || echo ' (one shared page pool; context = one request'"'"'s cap)')" \
   "$DRAFTER" "$VISION" "$MEMORY_RESERVE_GIB" "$PORT" "$FABRIC_DESC" "$(whost 1)" "$(whost 2)" "$(whost 3)" "$PREFILL_REDUCE"
 
-step 1 'Check all four Sparks: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports'
+step 1 "Check all four Sparks: Linux aarch64, $(rtc), the NVIDIA runtime, memory, disk and ports"
 if [[ "$DRY_RUN" == 1 ]]; then
   log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The links below are probed read-only.'
-  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on the three workers over ssh; a GB10 on each;"
+  log "Check Linux aarch64, $(rtc) access and the NVIDIA runtime here and on the three workers over ssh; a GB10 on each;"
   log "$MIN_AVAIL_GIB GiB available on each; disk for what is missing; port $PORT on $HOST and $NCCL_PORT-$((NCCL_PORT + 1)) here."
   if [[ "$MODE" == restart ]]; then DRY_RUN=1 "$REPO_ROOT/stop-tp4.sh"; fi
   tp4_probe_workers
 else
   [[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 ]] || fail E_PLATFORM 'This recipe requires Linux aarch64 (DGX Spark, GB10).'
-  for cmd in docker curl python3 flock gzip tar sha256sum nvidia-smi ssh ip awk getent; do
+  for cmd in "$RT_BIN" curl python3 flock gzip tar sha256sum nvidia-smi ssh ip awk getent; do
     command -v "$cmd" >/dev/null || fail E_DEPENDENCY "Missing command: $cmd. See README requirements."
   done
-  docker info >/dev/null 2>&1 || fail E_DOCKER 'Cannot talk to Docker. Start the daemon and check socket permissions.'
-  if (( EUID != 0 )) && ! id -nG | tr ' ' '\n' | grep -qx docker; then
-    fail E_DOCKER_GROUP 'Your login is not in the docker group. Add it and start a new login session.'
+  [[ "$CONTAINER_RT_SUDO" != 1 ]] || sudo -n true >/dev/null 2>&1 \
+    || fail E_DOCKER 'CONTAINER_RT_SUDO=1 needs passwordless sudo (sudo -n).'
+  rt_require || fail E_DOCKER "Cannot talk to $(rtc). Start the daemon and check socket permissions."
+  if [[ "$CONTAINER_RT" == docker ]]; then
+    if (( EUID != 0 )) && ! id -nG | tr ' ' '\n' | grep -qx docker; then
+      fail E_DOCKER_GROUP 'Your login is not in the docker group. Add it and start a new login session.'
+    fi
   fi
-  nvidia_docker_ready '' || fail E_NVIDIA_RUNTIME 'Docker cannot give a container the GPU: install NVIDIA Container Toolkit.'
-  log '[I_PLATFORM] Linux aarch64, Docker access and GPU passthrough are ready here.'
+  nvidia_docker_ready '' || fail E_NVIDIA_RUNTIME "$(rtc) cannot give a container the GPU: install NVIDIA Container Toolkit."
+  log "[I_PLATFORM] Linux aarch64, $(rtc) access and GPU passthrough are ready here."
   tp4_probe_workers
   mkdir -p "$STATE_DIR"
   exec 8>"$STATE_DIR/start.lock"
   flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
-  running=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)
+  running=$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)
   if [[ "$running" == true && "$MODE" == start ]]; then
     log "$CONTAINER_NAME is already running. Endpoint: $URL/v1"
     log "Use $TP4_START restart to apply changed settings, or ./stop-tp4.sh to stop it."
@@ -488,8 +494,8 @@ else
     exit 0
   fi
   any=0
-  docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && any=1
-  for i in $(worker_ids); do wssh_n "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && any=1; done
+  ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && any=1
+  for i in $(worker_ids); do wssh_n "$i" ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && any=1; done
   (( any == 0 )) || GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop-tp4.sh"
   names=$(nvidia-smi -L 2>/dev/null) || fail E_GPU 'Cannot list GPUs. Check the driver.'
   grep -q 'GB10' <<< "$names" || warn W_GPU "This Spark's GPU is not a GB10: $(head -1 <<< "$names")."
@@ -503,8 +509,8 @@ else
   else warn W_RAM 'Cannot read MemAvailable on this Spark.'; fi
   tp4_worker_memory
   if ! image_ready; then
-    docker_root=$(docker info --format '{{.DockerRootDir}}') || fail E_DISK 'Cannot locate Docker storage.'
-    free=$(df -Pk -- "$docker_root" | awk 'END {printf "%d\n", $4 / 1048576}')
+    docker_root=$(rt_root) || fail E_DISK 'Cannot locate the image store.'
+    free=$(rt_df -Pk -- "$docker_root" | awk 'END {printf "%d\n", $4 / 1048576}')
     (( free >= IMAGE_FREE_GIB )) || fail E_DISK "Need $IMAGE_FREE_GIB GiB free under $docker_root for the image build; only $free GiB available."
   fi
   log '[I_DISK] Enough disk space on this Spark for what is still missing.'

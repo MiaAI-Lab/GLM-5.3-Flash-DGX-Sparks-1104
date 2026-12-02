@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stop the four ranks of ./start-tp4.sh or ./start-tp4-switchless.sh, save one gzipped archive with their logs and keep the newest LOG_KEEP (10).
 # Rank 0 goes first: it drains its requests and ends the followers' steps; then ranks 1, 2 and 3 on the workers.
-# A rank that still runs after the STOP_TIMEOUT stop gets docker kill; one still running after the kill fails the
+# A rank that still runs after the STOP_TIMEOUT stop gets ctr kill; one still running after the kill fails the
 # stop, so a start aborts for a human instead of layering a second container onto a wedged one.
 # Usage: ./stop-tp4.sh; DRY_RUN=1 ./stop-tp4.sh prints the plan and changes nothing.
 # Only this recipe's containers (label tf.recipe=glm53-spark) are stopped; any other container is left alone.
@@ -36,15 +36,14 @@ sys.exit(1) if type(n) is not int or n < 0 else print(n)' 2>/dev/null) || open='
 }
 if [[ "$DRY_RUN" == 1 ]]; then
   log "Stop each rank only if its container carries the label tf.recipe=glm53-spark, rank 0 first (up to $STOP_TIMEOUT s each):"
-  plan docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"
-  for i in $(worker_ids); do plan ssh "$(wtarget "$i")" docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"; done
+  plan "${RT[@]}" stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"
+  for i in $(worker_ids); do plan ssh "$(wtarget "$i")" ctr stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"; done
   log "  Save the four ranks' Docker output as $LOG_DIR/glm53-spark-tp4-<timestamp>.tar.gz; keep the newest $LOG_KEEP archives."
-  plan docker rm "$CONTAINER_NAME"
-  for i in $(worker_ids); do plan ssh "$(wtarget "$i")" docker rm "$CONTAINER_NAME"; done
+  plan "${RT[@]}" rm "$CONTAINER_NAME"
+  for i in $(worker_ids); do plan ssh "$(wtarget "$i")" ctr rm "$CONTAINER_NAME"; done
   exit 0
 fi
-command -v docker >/dev/null || fail E_DEPENDENCY 'Missing command: docker.'
-docker info >/dev/null 2>&1 || fail E_DOCKER 'Cannot talk to Docker. Start the daemon and check socket permissions.'
+rt_require || fail E_DEPENDENCY "Missing or unreachable runtime: $(rtc) (CONTAINER_RT=$CONTAINER_RT$([[ "$CONTAINER_RT_SUDO" == 1 ]] && echo ', sudo -n')). Start the daemon and check socket permissions."
 if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then
   mkdir -p "$STATE_DIR"
   exec 8>"$STATE_DIR/start.lock"
@@ -52,67 +51,67 @@ if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then
 fi
 
 declare -a there=(0 0 0 0)
-docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && there[0]=1
-for i in $(worker_ids); do wssh_n "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && there[i]=1; done
+ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && there[0]=1
+for i in $(worker_ids); do wssh_n "$i" ctr container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && there[i]=1; done
 if (( there[0] + there[1] + there[2] + there[3] == 0 )); then
   log "No container named $CONTAINER_NAME on any of the four Sparks. Nothing to stop."; exit 0
 fi
 # Each Spark is checked for this recipe's label before anything is stopped.
 if (( there[0] )); then
-  [[ "$(docker inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME")" == glm53-spark ]] \
+  [[ "$(ctr inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME")" == glm53-spark ]] \
     || fail E_STOP "$CONTAINER_NAME here was not started by this recipe (no tf.recipe=glm53-spark label); not touching it."
 fi
 for i in $(worker_ids); do
   (( there[i] )) || continue
-  [[ "$(wssh_n "$i" docker inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME" 2>/dev/null || true)" == glm53-spark ]] \
+  [[ "$(wssh_n "$i" ctr inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME" 2>/dev/null || true)" == glm53-spark ]] \
     || fail E_STOP "$CONTAINER_NAME on $(whost "$i") was not started by this recipe; not touching it."
 done
 
 RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
 [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || { RUN_LOG_DIR="$LOG_DIR/run-tp4-stopped-$(date -u +%Y%m%dT%H%M%SZ)-$$"; mkdir -p "$RUN_LOG_DIR"; }
 
-if (( there[0] )) && [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME")" == true ]]; then
+if (( there[0] )) && [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME")" == true ]]; then
   warn_open_requests
   log "Stopping rank 0 here (up to $STOP_TIMEOUT s; requests in progress get TF_DRAIN_S to finish)."
-  docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    warn W_STOP "Rank 0 still runs after the ${STOP_TIMEOUT}s stop; docker kill."
-    docker kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  ctr stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  if [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    warn W_STOP "Rank 0 still runs after the ${STOP_TIMEOUT}s stop; $(rtc) kill."
+    ctr kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
-  if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    fail E_STOP "Rank 0 still runs after stop and kill. A human must clean it up (docker ps; docker rm -f $CONTAINER_NAME) before a start can be trusted."
+  if [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    fail E_STOP "Rank 0 still runs after stop and kill. A human must clean it up ($(rtc) ps; $(rtc) rm -f $CONTAINER_NAME) before a start can be trusted."
   fi
 fi
 for i in $(worker_ids); do
   (( there[i] )) || continue
   log "Stopping rank $i on $(whost "$i")."
-  wssh_n "$i" docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  if [[ "$(wssh_n "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    warn W_STOP "Rank $i still runs on $(whost "$i") after the ${STOP_TIMEOUT}s stop; docker kill."
-    wssh_n "$i" docker kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  wssh_n "$i" ctr stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  if [[ "$(wssh_n "$i" ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    warn W_STOP "Rank $i still runs on $(whost "$i") after the ${STOP_TIMEOUT}s stop; $(rtc) kill."
+    wssh_n "$i" ctr kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
-  if [[ "$(wssh_n "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    fail E_STOP "Rank $i on $(whost "$i") still runs after stop and kill. A human must clean it up there (docker ps; docker rm -f $CONTAINER_NAME)."
+  if [[ "$(wssh_n "$i" ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    fail E_STOP "Rank $i on $(whost "$i") still runs after stop and kill. A human must clean it up there ($(rtc) ps; $(rtc) rm -f $CONTAINER_NAME)."
   fi
 done
 
 mkdir -p "$LOG_DIR"
-(( there[0] == 0 )) || docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || warn W_LOG 'Could not save rank 0 output.'
-(( there[0] == 0 )) || docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.json" 2>/dev/null || true
+(( there[0] == 0 )) || ctr logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || warn W_LOG 'Could not save rank 0 output.'
+(( there[0] == 0 )) || ctr inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.json" 2>/dev/null || true
 for i in $(worker_ids); do
   (( there[i] )) || continue
-  wssh_n "$i" docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || warn W_LOG "Could not save rank $i output."
-  wssh_n "$i" docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.json" 2>/dev/null || true
+  wssh_n "$i" ctr logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || warn W_LOG "Could not save rank $i output."
+  wssh_n "$i" ctr inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.json" 2>/dev/null || true
 done
 
 archive="$LOG_DIR/glm53-spark-tp4-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
 tar -czf "$archive.tmp" -C "$RUN_LOG_DIR" . || fail E_LOG 'Could not archive logs. Check LOG_DIR space and permissions; the stopped containers were retained.'
 mv -- "$archive.tmp" "$archive"
-(( there[0] == 0 )) || docker rm "$CONTAINER_NAME" >/dev/null || fail E_STOP 'Logs were saved, but Docker could not remove rank 0.'
+(( there[0] == 0 )) || ctr rm "$CONTAINER_NAME" >/dev/null || fail E_STOP "Logs were saved, but $(rtc) could not remove rank 0."
 for i in $(worker_ids); do
   (( there[i] )) || continue
-  wssh_n "$i" docker rm "$CONTAINER_NAME" >/dev/null 2>&1 \
-    || warn W_STOP "Logs were saved, but rank $i on $(whost "$i") could not be removed; remove it there with: docker rm $CONTAINER_NAME"
+  wssh_n "$i" ctr rm "$CONTAINER_NAME" >/dev/null 2>&1 \
+    || warn W_STOP "Logs were saved, but rank $i on $(whost "$i") could not be removed; remove it there with: ctr rm $CONTAINER_NAME"
 done
 if [[ "$RUN_LOG_DIR" == "$LOG_DIR"/run-tp4-* && ! -L "$RUN_LOG_DIR" ]]; then
   rm -rf -- "$RUN_LOG_DIR"

@@ -27,6 +27,13 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
 fi
 unset _cfg_key _cfg_line _cfg_value
 
+# --- the container runtime --------------------------------------------------------------------------------------
+# CONTAINER_RT=docker (upstream default) | podman; CONTAINER_RT_SUDO=1 runs podman under sudo -n (rootful, required
+# for the worker's read-only NFS volume and for a slice such as tensorfold.slice). See scripts/runtime.sh; every
+# entry point inherits this, and scripts/tests/runtime.sh checks that no script still names a runtime directly.
+# shellcheck source=scripts/runtime.sh
+source "$REPO_ROOT/scripts/runtime.sh"
+
 # --- pinned engine build (hashed into the image tag with docker/ and patches/engine/*.patch) ----------------------
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
 TF_REF="${TF_REF:-81de26f649677aa72ae0034d4af6e010cd947038}"
