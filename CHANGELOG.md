@@ -1,5 +1,16 @@
 # Changelog
 
+- **2026-12-02** -- The recipe stops naming a container runtime. `scripts/runtime.sh` (new) resolves
+  `CONTAINER_RT=docker` (default, unchanged) or `podman`, with `CONTAINER_RT_SUDO=1` for rootful podman and
+  `CGROUP_PARENT` for a system slice; every production script goes through it (`ctr`/`RT`/the `rt_*` helpers) and
+  the ssh wrappers send the same resolution to the workers, so two Sparks run the same recipe under either runtime.
+  The six differences — `podman build --network host`, `podman save --format docker-archive`, no `--shm-size` with
+  `--ipc=host`, the NFS volume option spelling (`device=server:/path` under podman), the image store
+  (`Store.GraphRoot`, read through `sudo -n`: `0700 root` is invisible to the login user), and bind-mount sources —
+  are handled where they bite; `scripts/tests/runtime.sh` (new) asserts no script names a runtime directly,
+  `scripts/tests/memguard-detached.sh` follows the `ctr` rename, `scripts/local.sh.example` documents the three
+  keys, the README points at [docs/PODMAN.md](docs/PODMAN.md) (new). Docker pairs are untouched.
+
 - **2026-11-21** -- `L2PF` defaults to `1` and is always passed to the ranks: on TensorFold 1.3.0 an unset
   `TF_GLM_L2PF` means on for a GB10 (`cuda_l2pf.zig`), so every 1.3.0 start already prefetched and `L2PF=0` could not
   turn it off (`TF_GLM_L2PF` is recipe-managed, so exporting it did not help either). Serving is unchanged at the

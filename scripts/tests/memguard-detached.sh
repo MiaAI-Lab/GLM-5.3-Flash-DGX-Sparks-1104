@@ -11,7 +11,7 @@ fn=$(awk '/^start_memguard\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }'
 [[ -n "$fn" ]] || { echo 'start_memguard not found in start.sh' >&2; exit 1; }
 { cat <<'SCRIPT'
 set -u
-docker() { echo true; }
+ctr() { echo true; }
 mem_avail_gb() { echo 50; }
 worker_avail_gib() { echo 50; }
 at_least() { return 0; }

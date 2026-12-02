@@ -25,6 +25,11 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/nodes.sh"
 
 validate_config() {
   local key path
+  [[ "$CONTAINER_RT" =~ ^(docker|podman)$ ]] || fail E_CONFIG 'CONTAINER_RT must be docker or podman.'
+  [[ "$CONTAINER_RT_SUDO" =~ ^[01]$ ]] || fail E_CONFIG 'CONTAINER_RT_SUDO must be 0 or 1.'
+  [[ "$CONTAINER_RT_SUDO" == 0 || "$CONTAINER_RT" == podman ]] \
+    || fail E_CONFIG 'CONTAINER_RT_SUDO=1 with CONTAINER_RT=docker: only podman needs the root wrapper (and rootful podman, so leave both set only when starting a podman pair).'
+  [[ -z "$CGROUP_PARENT" || "$CGROUP_PARENT" =~ ^[A-Za-z0-9_.@:-]+$ ]] || fail E_CONFIG 'CGROUP_PARENT must be a systemd slice name such as tensorfold.slice, or empty.'
   [[ "$DRY_RUN" =~ ^[01]$ ]] || fail E_CONFIG 'DRY_RUN must be 0 or 1.'
   [[ "$MODEL_SOURCE" =~ ^(local|download)$ ]] || fail E_CONFIG 'MODEL_SOURCE must be local or download.'
   [[ "$DRAFTER" =~ ^(dflash2|mtp|none)$ ]] || fail E_CONFIG 'DRAFTER must be dflash2, mtp or none.'
@@ -170,47 +175,41 @@ set_image() {
   } | sha256sum | cut -c1-12)
   IMAGE=${IMAGE:-$IMAGE_REPO:$PATCHES_HASH}
 }
-image_ready() { [[ "$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)" == "$PATCHES_HASH" ]]; }
+image_ready() { [[ "$(ctr image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)" == "$PATCHES_HASH" ]]; }
 
-# Docker can hand a container the GPU. Two mechanisms are in the field and both are fine: an `nvidia` runtime
-# registered with the daemon, or the NVIDIA Container Toolkit's prestart hook, which `--gpus` uses with plain runc --
-# what DGX OS ships on a Spark, where `docker info` lists no nvidia runtime at all. Pass "worker" to check the worker.
+# A runtime can hand a container the GPU. Two mechanisms are in the field and both are fine: an `nvidia` runtime
+# registered with the Docker daemon, or the NVIDIA Container Toolkit's prestart hook, which `--gpus` uses with plain
+# runc -- what DGX OS ships on a Spark, where `docker info` lists no nvidia runtime at all. Podman uses the same
+# toolkit hook. Pass "worker" to check the worker.
 nvidia_docker_ready() {
-  local where=${1:-} runtimes
-  if [[ "$where" == worker ]]; then
-    runtimes=$(wssh docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
-    [[ "$runtimes" != *'"nvidia"'* ]] || return 0
-    wssh test -x /usr/bin/nvidia-container-runtime-hook >/dev/null 2>&1 && return 0
-    wssh test -x /usr/bin/nvidia-ctk >/dev/null 2>&1 && return 0
-    return 1
-  fi
-  runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
-  [[ "$runtimes" != *'"nvidia"'* ]] || return 0
-  [[ ! -x /usr/bin/nvidia-container-runtime-hook ]] || return 0
-  [[ ! -x /usr/bin/nvidia-ctk ]] || return 0
-  return 1
+  local where=${1:-}
+  if [[ "$where" == worker ]]; then wssh rt_has_gpu; else rt_has_gpu; fi
 }
 
 check_platform() {
   local cmd
   [[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 ]] || fail E_PLATFORM 'This recipe requires Linux aarch64 (DGX Spark, GB10).'
-  for cmd in docker curl python3 flock gzip tar sha256sum nvidia-smi ssh rsync ip awk; do
+  for cmd in $(rtc) curl python3 flock gzip tar sha256sum nvidia-smi ssh rsync ip awk; do
     command -v "$cmd" >/dev/null || fail E_DEPENDENCY "Missing command: $cmd. See README requirements."
   done
-  docker info >/dev/null 2>&1 || fail E_DOCKER 'Cannot talk to Docker. Start the daemon and check socket permissions.'
-  if (( EUID != 0 )) && ! id -nG | tr ' ' '\n' | grep -qx docker; then
-    fail E_DOCKER_GROUP 'Your login is not in the docker group. Add it and start a new login session.'
+  [[ "$CONTAINER_RT_SUDO" != 1 ]] || sudo -n true >/dev/null 2>&1 \
+    || fail E_DOCKER 'CONTAINER_RT_SUDO=1 needs passwordless sudo (sudo -n); rootful podman is required for the NFS volume and the system slice.'
+  rt_require || fail E_DOCKER "Cannot talk to $(rtc). Start the daemon and check socket permissions."
+  if [[ "$CONTAINER_RT" == docker ]]; then
+    if (( EUID != 0 )) && ! id -nG | tr ' ' '\n' | grep -qx docker; then
+      fail E_DOCKER_GROUP 'Your login is not in the docker group. Add it and start a new login session.'
+    fi
   fi
-  nvidia_docker_ready '' || fail E_NVIDIA_RUNTIME 'Docker cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook (nvidia-container-runtime-hook / nvidia-ctk). Install NVIDIA Container Toolkit.'
-  log '[I_PLATFORM] Linux aarch64, Docker access and GPU passthrough are ready.'
+  nvidia_docker_ready '' || fail E_NVIDIA_RUNTIME "$(rtc) cannot give a container the GPU: no NVIDIA Container Toolkit hook (nvidia-container-runtime-hook / nvidia-ctk). Install NVIDIA Container Toolkit."
+  log "[I_PLATFORM] Linux aarch64, $(rtc) access and GPU passthrough are ready."
   worker_reachable || fail E_WORKER "Cannot reach $WORKER over ssh with $SSH_OPTS. Set up key-based login (ssh-copy-id) and check WORKER."
   local wname wmachine
   wmachine=$(wssh uname -m 2>/dev/null || true)
   [[ "$wmachine" == aarch64 ]] || fail E_WORKER "$(worker_host) reports $wmachine, not aarch64: both ranks run the same aarch64 image."
-  wssh docker info >/dev/null 2>&1 || fail E_WORKER "$(worker_host) cannot talk to Docker (is your login there in the docker group?)."
-  nvidia_docker_ready worker || fail E_WORKER "$(worker_host) cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
+  wssh ctr info >/dev/null 2>&1 || fail E_WORKER "$(worker_host) cannot talk to $(rtc) (is your login there permitted to run it?)."
+  nvidia_docker_ready worker || fail E_WORKER "$(worker_host) cannot give a container the GPU: no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
   wname=$(wssh hostname 2>/dev/null || echo "$(worker_host)")
-  log "[I_WORKER] $wname reachable over ssh, aarch64, Docker with the NVIDIA runtime."
+  log "[I_WORKER] $wname reachable over ssh, aarch64, $(rtc) with GPU passthrough."
   worker_home_defaults
 }
 
@@ -295,14 +294,14 @@ check_disk() {
   fi
   if [[ "$DRAFTER" == dflash2 ]] && ! drafter_ready; then paths+=("$DFLASH2_DIR"); sizes+=("$DFLASH2_FREE_GIB"); labels+=(DFlash2); fi
   if ! image_ready; then
-    docker_root=$(docker info --format '{{.DockerRootDir}}') || fail E_DISK 'Cannot locate Docker storage.'
+    docker_root=$(rt_root) || fail E_DISK 'Cannot locate the image store.'
     paths+=("$docker_root"); sizes+=("$IMAGE_FREE_GIB"); labels+=(image)
   fi
   local -A need_by_device=() free_by_device=() names_by_device=()
   for (( i=0; i<${#paths[@]}; i++ )); do
     path=${paths[i]}; need=${sizes[i]}; label=${labels[i]}; ancestor=$path
-    while [[ ! -e "$ancestor" ]]; do ancestor=$(dirname -- "$ancestor"); done
-    read -r device free < <(df -Pk -- "$ancestor" | awk 'END {print $1, $4}')
+    while ! rt_exists "$ancestor"; do ancestor=$(dirname -- "$ancestor"); done
+    read -r device free < <(rt_df -Pk -- "$ancestor" | awk 'END {print $1, $4}')
     [[ "$free" =~ ^[0-9]+$ ]] || fail E_DISK "Cannot inspect available disk space for $label."
     need_by_device[$device]=$(( ${need_by_device[$device]:-0} + need * 1024 * 1024 ))
     free_by_device[$device]=$free
@@ -319,12 +318,12 @@ check_disk() {
 check_worker_disk() {
   local need free root
   need=0
-  if ! wssh docker image inspect "$IMAGE" >/dev/null 2>&1; then need=$(( need + IMAGE_FREE_GIB )); fi
+  if ! wssh ctr image inspect "$IMAGE" >/dev/null 2>&1; then need=$(( need + IMAGE_FREE_GIB )); fi
   if [[ "$WORKER_WEIGHTS" == rsync ]] && ! worker_weights_ready "$WORKER_MODEL_DIR" "$MODEL_REVISION"; then
     need=$(( need + ${MODEL_FREE_GIB%.*} ))
   fi
   (( need > 0 )) || { log "[I_DISK] $(worker_host) needs no new space (image and weights are in place)."; return 0; }
-  root=$(wssh docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+  root=$(wssh rt_root 2>/dev/null || echo /var/lib/containers/storage)
   free=$(worker_free_gib "$root")
   [[ "$free" =~ ^[0-9]+$ ]] || { warn W_DISK "Cannot read $(worker_host)'s free disk space; the start goes on."; return 0; }
   (( free >= need )) || fail E_DISK "$(worker_host) needs about $need GiB free (image and/or checkpoint); it has $free GiB on $root."
@@ -341,21 +340,21 @@ prepare_image() {
   if [[ "$DRY_RUN" != 1 ]]; then
     if image_ready; then log "Image is ready: $IMAGE (tf.patches=$PATCHES_HASH)"; return; fi
     local other
-    other=$(docker images -q --filter "label=tf.patches=$PATCHES_HASH" | head -n1)
+    other=$(ctr images -q --filter "label=tf.patches=$PATCHES_HASH" | head -n1)
     if [[ -n "$other" ]]; then
-      docker tag "$other" "$IMAGE" || fail E_IMAGE "Cannot tag image $other as $IMAGE."
+      ctr tag "$other" "$IMAGE" || fail E_IMAGE "Cannot tag image $other as $IMAGE."
       log "Image is ready: $other tagged $IMAGE (tf.patches=$PATCHES_HASH)"; return
     fi
   else
-    log "Skipped when an image labelled tf.patches=$PATCHES_HASH exists (docker image inspect $IMAGE):"
+    log "Skipped when an image labelled tf.patches=$PATCHES_HASH exists ($(rtc) image inspect $IMAGE):"
   fi
   log "Build $IMAGE: TensorFold ${TF_REF:0:12} with $PATCH_COUNT engine patches, Zig $ZIG_VERSION, sm_$SM."
-  run docker build -f "$REPO_ROOT/docker/Dockerfile" -t "$IMAGE" --label "tf.patches=$PATCHES_HASH" \
+  run "${RT[@]}" build $(rt_build_net) -f "$REPO_ROOT/docker/Dockerfile" -t "$IMAGE" --label "tf.patches=$PATCHES_HASH" \
     --build-arg "TF_REPO=$TF_REPO" --build-arg "TF_REF=$TF_REF" --build-arg "ZIG_VERSION=$ZIG_VERSION" \
     --build-arg "ZIG_SHA256=$ZIG_SHA256" --build-arg "SM=$SM" --build-arg "PATCHES_HASH=$PATCHES_HASH" \
     --build-arg "ZIG_CPU=$ZIG_CPU" ${NCCL_WHEEL:+--build-arg "NCCL_WHEEL=$NCCL_WHEEL"} --build-arg "WITH_VIDEO=$WITH_VIDEO" \
     "${build_flags[@]}" "$REPO_ROOT" || fail E_IMAGE 'Image build failed. Check disk space, network access and the first build error.'
-  run docker run --rm --network none --entrypoint "$TF_BIN" "$IMAGE" --version \
+  run "${RT[@]}" run --rm --network none --entrypoint "$TF_BIN" "$IMAGE" --version \
     || fail E_IMAGE "The built image has no working $TF_BIN."
 }
 
