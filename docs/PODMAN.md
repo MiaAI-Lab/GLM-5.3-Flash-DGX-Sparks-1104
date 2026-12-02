@@ -45,6 +45,19 @@ CGROUP_PARENT=tensorfold.slice   # --cgroup-parent for the rank containers (your
    `remote_ctr` (the exported `CONTAINER_RT`/`CONTAINER_RT_SUDO` plus the function definitions), so a remote `ctr …`
    means the same runtime there. A worker that re-execs itself (`setsid nohup "$0" run`) keeps the settings because
    they are *exported*, not a `VAR=x` prefix.
+8. **Short-name image references** — the Dockerfile's `FROM nvidia/cuda:…` depends on the host resolving short
+   names; podman refuses them without a `containers-registries.conf` that lists docker.io
+   (`short-name … did not resolve to an alias and no containers-registries.conf(5) was found`). One-time host prep:
+   ```sh
+   sudo mkdir -p /etc/containers/registries.conf.d
+   printf 'unqualified-search-registries = ["docker.io"]\n' | sudo tee /etc/containers/registries.conf.d/000-docker.conf
+   ```
+   A malformed drop-in makes `podman info` fail, which shows up as `[E_DOCKER] Cannot talk to sudo -n podman` —
+   check the drop-in first if the platform check passes but the build immediately refuses.
+9. **Stage shells in the Dockerfile** — with the Ubuntu base every stage's default shell is dash unless it sets
+   `SHELL ["/bin/bash", …]`, and SHELL is *not* inherited across `FROM` stages. The recipe's build stage runs
+   bashisms (`shopt`, arrays, `[[ ]]`), so any stage that uses them needs its own `SHELL` line; the fork sets it on
+   `codecs`, `build` and `video` (docker fails the same way — see the Dockerfile's comment).
 
 ## Verifying a port on the pair
 
