@@ -20,14 +20,18 @@ CONTAINER_RT="${CONTAINER_RT:-docker}"
 CONTAINER_RT_SUDO="${CONTAINER_RT_SUDO:-0}"
 CGROUP_PARENT="${CGROUP_PARENT:-}"
 
-# RT: the words that run a runtime command, as an array (also what a dry run prints). ctr(): the same as a function,
-# so it survives `declare -f` to the worker and is what the ssh one-liners and the memory guard can call.
+# RT_BIN: the runtime binary (docker|podman) - safe inside word lists where `$(rtc)` would expand to two words
+# (sudo -n podman). RT: the words that run a runtime command, as an array (also what a dry run prints). ctr(): the
+# same as a function, so it survives `declare -f` to the worker and is what the ssh one-liners and the memory guard
+# can call.
 rt_reload() {
   if [[ "$CONTAINER_RT" == podman ]]; then
     RT=(); [[ "$CONTAINER_RT_SUDO" != 1 ]] || RT=(sudo -n)
     RT+=(podman)
+    RT_BIN=podman
   else
     RT=(docker)
+    RT_BIN=docker
   fi
 }
 rt_reload

@@ -189,7 +189,7 @@ nvidia_docker_ready() {
 check_platform() {
   local cmd
   [[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 ]] || fail E_PLATFORM 'This recipe requires Linux aarch64 (DGX Spark, GB10).'
-  for cmd in $(rtc) curl python3 flock gzip tar sha256sum nvidia-smi ssh rsync ip awk; do
+  for cmd in "$RT_BIN" curl python3 flock gzip tar sha256sum nvidia-smi ssh rsync ip awk; do
     command -v "$cmd" >/dev/null || fail E_DEPENDENCY "Missing command: $cmd. See README requirements."
   done
   [[ "$CONTAINER_RT_SUDO" != 1 ]] || sudo -n true >/dev/null 2>&1 \
