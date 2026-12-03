@@ -466,7 +466,10 @@ through 256K.
    container exporting `/huggingface` for `~/.cache/huggingface`), name the exported paths in `NFS_MODEL_PATH` and
    `NFS_DFLASH2_PATH`. `FP8=1` needs about 306 GiB more on rank 0 (see below).
 5. **Write rank 0's `scripts/local.sh`.** The workers (in ring order on a ring), plus the weights; everything else is
-   the pair's settings. For a ring (your users, addresses and paths):
+   the pair's settings. **On TensorFold 1.3.7 and later** also set `RANK_SECRET_FILE` to one `openssl rand -hex 32`
+   file on rank 0 (mode 600): every rank link proves a shared key before its first byte, and a rank on more than one
+   host without one fails the liveness handshake. The launcher copies the file into each rank's cache dir (mounted at
+   `/state`) and names it to every rank as `TF_RANK_SECRET_FILE`; on 1.3.0 and earlier the setting is ignored. For a ring (your users, addresses and paths):
    ```sh
    WORKER=user@spark2           # cabled to this Spark
    WORKER2=user@spark3          # across the ring
@@ -609,6 +612,7 @@ only ever stops containers labelled `tf.recipe=glm53-spark`.
 | `[E_FABRIC]` | No directly reached address, or no RoCE v2 GID holding an IPv4 on the link's port: cable the Sparks on one subnet, or set `FABRIC_PEER` / `NCCL_IB_GID_INDEX` |
 | `[W_FABRIC]` a rail left out | The second rail does not carry a full-size ping; check the cable, the twin's address and MTU |
 | `[E_MEMORY]`, `[E_PORT]` | Less than `MIN_AVAIL_GIB` available (another rank, usually), or a port in use |
+| `RankAuthKeyRequired`, or `ranks on more than one host need a shared key` on 1.3.7 and later | Every rank link proves a shared key before its first byte on 1.3.7+. Put one `openssl rand -hex 32` file (mode 600) on rank 0 and set `RANK_SECRET_FILE` in `scripts/local.sh`; `scripts/tests/rank-secret-env.sh` checks the launchers carry it to every rank |
 | `RankMismatch`, `RankNeverCame`, NCCL timeouts | The ranks were started differently, or rank 1 did not reach rank 0 within 300 s: check `rank1.log` and the ports; `NCCL_DEBUG=INFO` for detail |
 | `vendor_err 0x81` | A rail without a path to its partner was set by hand through `TF_ROCE_HCA` |
 | A long prompt dies in a RoCE gather | The gather has no wait setting at this pin; `ROCE=off` puts every exchange on NCCL |

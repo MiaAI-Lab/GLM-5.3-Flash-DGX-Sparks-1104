@@ -224,7 +224,7 @@ MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORF
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
  TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST
  TF_GLM_KV_SHARD TF_GLM_L2PF TF_EXTRA_EOS TF_THINK_OFF_SPLIT TF_ROCE TF_ROCE_RING TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF TF_GLM_PREFILL_REDUCE
- NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS NCCL_ALGO NCCL_GRAPH_FILE
+ NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS TF_RANK_SECRET_FILE NCCL_ALGO NCCL_GRAPH_FILE
  NCCL_CROSS_NIC NCCL_IB_SUBNET_AWARE_ROUTING NCCL_P2P_DISABLE NCCL_SHM_DISABLE NCCL_IB_MERGE_NICS NCCL_IB_SUBNET_PREFIX_LEN
  NCCL_RUNTIME_CONNECT NCCL_CUMEM_ENABLE NCCL_CUMEM_HOST_ENABLE '
 build_env_args() {
@@ -242,13 +242,21 @@ build_env_args() {
   [[ "$CACHE_FIRST" != 1 ]] || ENV_ARGS+=(-e "TF_PROMPT_CACHE_FIRST=1")
   # L2PF: each decode window's next weights read into L2 (every rank must agree). Named either way: unset is on on GB10
   ENV_ARGS+=(-e "TF_GLM_L2PF=$L2PF")
+  # RANK_SECRET_FILE: TensorFold 1.3.7+ proves every rank link with a shared key. Rank 0 reads it from its cache dir
+  # (mounted at /state); scripts/tp4.sh ships the same bytes to every worker's. 1.3.0 and earlier never read it.
+  if [[ -n "$RANK_SECRET_FILE" ]]; then
+    [[ -r "$RANK_SECRET_FILE" ]] || fail E_RANK_SECRET "RANK_SECRET_FILE: cannot read $RANK_SECRET_FILE"
+    install -m 600 -- "$RANK_SECRET_FILE" "$CACHE_DIR/.rank-secret"
+    ENV_ARGS+=(-e "TF_RANK_SECRET_FILE=$RANK_SECRET_MOUNT")
+  fi
   # EXTRA_EOS: engine patch 0120 ends a reply at these tokens too (every rank alike)
   [[ "$EXTRA_EOS" == none ]] || ENV_ARGS+=(-e "TF_EXTRA_EOS=$EXTRA_EOS")
   # THINK_OFF_SPLIT: engine patch 0121 moves a thinking-off draft closed by </think> into reasoning_content
   [[ "$THINK_OFF_SPLIT" == 0 ]] || ENV_ARGS+=(-e "TF_THINK_OFF_SPLIT=$THINK_OFF_SPLIT")
   PASS_ENV=()
   while IFS= read -r key; do
-    [[ "$MANAGED_ENV" != *" $key "* ]] || continue
+    # " $MANAGED_ENV " so a key last in the list (no trailing space there) still matches
+    [[ " $MANAGED_ENV " != *" $key "* ]] || continue
     case "$key" in TF_*|TENSORFOLD_*|NCCL_*) ENV_ARGS+=(-e "$key"); PASS_ENV+=("$key") ;; esac
   done < <(compgen -e | LC_ALL=C sort)
 }

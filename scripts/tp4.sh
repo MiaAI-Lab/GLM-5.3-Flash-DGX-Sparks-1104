@@ -374,6 +374,7 @@ tp4_rank_env() {
     # the cuMem setting it needs; not measured on a switch with this engine.
     RANK_ENV+=(-e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1 -e NCCL_RUNTIME_CONNECT=1 -e NCCL_CUMEM_ENABLE=1 -e NCCL_CUMEM_HOST_ENABLE=0
                -e "NCCL_MIN_NCHANNELS=$NCCL_CHANNELS" -e "NCCL_MAX_NCHANNELS=$NCCL_CHANNELS")
+  [[ -z "$RANK_SECRET_FILE" ]] || RANK_ENV+=(-e "TF_RANK_SECRET_FILE=$RANK_SECRET_MOUNT")
     RANK_MOUNTS=()
     return 0
   fi
@@ -381,6 +382,7 @@ tp4_rank_env() {
              -e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1 -e NCCL_IB_MERGE_NICS=0
              -e NCCL_RUNTIME_CONNECT=1 -e NCCL_CUMEM_ENABLE=1 -e NCCL_CUMEM_HOST_ENABLE=0
              -e "NCCL_MIN_NCHANNELS=$NCCL_CHANNELS" -e "NCCL_MAX_NCHANNELS=$NCCL_CHANNELS")
+  [[ -z "$RANK_SECRET_FILE" ]] || RANK_ENV+=(-e "TF_RANK_SECRET_FILE=$RANK_SECRET_MOUNT")
   [[ -z "$RING_PREFIX" ]] || RANK_ENV+=(-e "NCCL_IB_SUBNET_PREFIX_LEN=$RING_PREFIX")
   if [[ "$ROCE_RING" == on ]]; then
     # the engine's ring all-gather: TF_ROCE_HCA names the device toward the previous rank, then the one toward the next
@@ -465,6 +467,11 @@ tp4_worker_mounts() {
     [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" tee "${WORKER_STATE[i]}/chat_template.jinja" < "$TEMPLATE_FILE" >/dev/null \
       || fail E_START "Could not place the chat template on $(whost "$i")."
     WMOUNTS+=(-v "${WORKER_STATE[i]}/chat_template.jinja:/templates/chat_template.jinja:ro")
+  fi
+  if [[ -n "$RANK_SECRET_FILE" ]]; then
+    [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" tee "${WORKER_CACHE[i]}/.rank-secret" < "$RANK_SECRET_FILE" >/dev/null \
+      || fail E_RANK_SECRET "Could not place the rank secret on $(whost "$i")."
+    wssh_n "$i" chmod 600 "${WORKER_CACHE[i]}/.rank-secret" 2>/dev/null
   fi
   WMOUNTS+=(-v "${WORKER_CACHE[i]}:/state" "${RANK_MOUNTS[@]}")
 }
