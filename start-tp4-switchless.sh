@@ -248,7 +248,8 @@ build_env_args() {
   [[ "$THINK_OFF_SPLIT" == 0 ]] || ENV_ARGS+=(-e "TF_THINK_OFF_SPLIT=$THINK_OFF_SPLIT")
   PASS_ENV=()
   while IFS= read -r key; do
-    [[ "$MANAGED_ENV" != *" $key "* ]] || continue
+    # " $MANAGED_ENV " so a key last in the list (no trailing space there) still matches
+    [[ " $MANAGED_ENV " != *" $key "* ]] || continue
     case "$key" in TF_*|TENSORFOLD_*|NCCL_*) ENV_ARGS+=(-e "$key"); PASS_ENV+=("$key") ;; esac
   done < <(compgen -e | LC_ALL=C sort)
 }
