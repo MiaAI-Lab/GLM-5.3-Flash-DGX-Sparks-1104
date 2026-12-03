@@ -99,6 +99,14 @@ RING_NCCL_ALGO="${RING_NCCL_ALGO:-Ring}"         # NCCL_ALGO on the ring: Ring s
 # the device toward the previous rank then the one toward the next); every rank must bring it up or all four fall
 # back to NCCL together. off (the default until it is measured): NCCL carries every exchange.
 ROCE_RING="${ROCE_RING:-off}"
+# RANK_SECRET_FILE: on TensorFold 1.3.7 and later every rank link proves a shared key (a fresh nonce and an HMAC)
+# before its first byte, and a rank on more than one host without one fails the liveness handshake: "ranks on more
+# than one host need a shared key: set TF_RANK_SECRET_FILE" (platform/rank_auth.zig, #3041). Empty: no
+# TF_RANK_SECRET_FILE reaches the ranks, which TensorFold 1.3.0 and earlier never read. Otherwise one
+# openssl rand -hex 32 file, mode 600, on this Spark; the launcher copies it into every rank's cache dir (mounted
+# at /state), where each rank reads it at RANK_SECRET_MOUNT.
+RANK_SECRET_FILE="${RANK_SECRET_FILE:-}"
+RANK_SECRET_MOUNT="${RANK_SECRET_MOUNT:-/state/.rank-secret}"
 # The checkpoint and drafter paths as the NFS server on this Spark exports them, when they differ from MODEL_DIR and
 # DFLASH2_DIR (an NFS server in a container exports its own view: /huggingface/... for /home/you/.cache/huggingface/...).
 NFS_MODEL_PATH="${NFS_MODEL_PATH:-}"
