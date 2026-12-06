@@ -218,6 +218,11 @@ CACHE_FIRST="${CACHE_FIRST:-1}"
 # PROMPT_CACHE_GIB, device pages for kept prompt states: 5 on the pair (predicted to keep its two 1M windows, 4,096
 # pages, beside it), 8 with EXL3 at four Sparks (measured: all eight windows, 16,392 pages, and an 8.0 GiB cache), 4
 # with FP8=1 (measured: 6,147 pages and a 3.9 GiB cache).
+# The memory split is zero-sum on a GB10: lowering PROMPT_CACHE_GIB frees no host headroom, because the engine budgets
+# to the room each rank has at that start and the KV pool absorbs what the cache gives back (measured 2026-12-06 on the
+# 2-Spark pair: cache 17 -> 12 left MemAvailable unchanged at ~6.6 GiB). To hold headroom for another workload on the
+# pair -- an image build, for instance -- raise MEMORY_RESERVE_GIB for the window instead; it is the only lever that
+# moves MemAvailable.
 if [[ "${GLM_TP4:-0}" == 1 && "$FP8" == 1 ]]; then PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"
 elif [[ "${GLM_TP4:-0}" == 1 ]]; then PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-8}"
 else PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-5}"; fi
