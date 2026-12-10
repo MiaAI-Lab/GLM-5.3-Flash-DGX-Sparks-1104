@@ -365,7 +365,7 @@ graph_xml() {
 # the network every Spark shares (the LAN), not an alias only this Spark holds.
 tp4_rank_env() {
   local r=$1
-  RANK_ENV=(-e "TF_GLM_RANK=$r" -e "NCCL_IB_HCA=${NODE_HCAS[r]}")
+  RANK_ENV=(-e "NCCL_IB_HCA=${NODE_HCAS[r]}")
   (( r != 0 )) || RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}")
   [[ -z "${NODE_GID[r]}" ]] || RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
   if [[ "${FABRIC_EXPECT:-ring}" == mesh ]]; then
@@ -469,9 +469,8 @@ tp4_worker_mounts() {
     WMOUNTS+=(-v "${WORKER_STATE[i]}/chat_template.jinja:/templates/chat_template.jinja:ro")
   fi
   if [[ -n "$RANK_SECRET_FILE" ]]; then
-    [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" tee "${WORKER_CACHE[i]}/.rank-secret" < "$RANK_SECRET_FILE" >/dev/null \
+    [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" sh -c "umask 077; cat > $(printf '%q' "${WORKER_CACHE[i]}/.rank-secret")" < "$RANK_SECRET_FILE" \
       || fail E_RANK_SECRET "Could not place the rank secret on $(whost "$i")."
-    wssh_n "$i" chmod 600 "${WORKER_CACHE[i]}/.rank-secret" 2>/dev/null
   fi
   WMOUNTS+=(-v "${WORKER_CACHE[i]}:/state" "${RANK_MOUNTS[@]}")
 }

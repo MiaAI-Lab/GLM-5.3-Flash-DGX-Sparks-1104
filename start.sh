@@ -202,7 +202,7 @@ build_env_args() {
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e "TENSORFOLD_MEMORY_RESERVE_GIB=$MEMORY_RESERVE_GIB"
     -e "TF_GLM_DENSE_BITS=$(bits "$DENSE")" -e "TF_GLM_HEAD_BITS=$(bits "$HEAD")" -e "TF_GLM_CLEAR_THINKING=$CLEAR_THINKING"
     -e "TF_KV_PAGES=$KV_PAGES" -e "TF_GLM_CE_EXCHANGE=$CE_EXCHANGE" -e "TF_GLM_ABSORB_MMA=$ABSORB_MMA" -e "TF_GLM_W8A8=$W8A8"
-    -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" -e "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT"
+    -e "TF_CUDA_DEVICE=0" -e "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT"
     -e "TF_ROCE=$([[ "$ROCE" == on ]] && echo 1 || echo 0)" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
     -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
@@ -253,7 +253,7 @@ write_worker_env() {
 # Rank r's own placement and link settings.
 rank_env_args() {
   local r=$1
-  RANK_ENV=(-e "TF_GLM_RANK=$r")
+  RANK_ENV=()
   if (( r == 0 )); then
     RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=$LINK_DEV" -e "NCCL_IB_HCA=$LINK_HCA" -e "NCCL_IB_GID_INDEX=$LINK_GID")
     [[ "$ROCE" != on ]] || RANK_ENV+=(-e "TF_ROCE_HCA=$LINK_HCA")
@@ -280,8 +280,8 @@ show_ranks() {
     else
       printf '  rank %s on %s (follows rank 0'"'"'s steps, binds no port):\n    ' "$r" "$(worker_host)"
     fi
-    shq env "TF_GLM_RANK=$r" "TF_GLM_WORLD=$TP" TF_CUDA_DEVICE=0 "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT" \
-      "$TF_BIN" serve /model "${SERVE_ARGS[@]}"
+    shq env TF_CUDA_DEVICE=0 "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT" \
+      "$TF_BIN" serve /model --tp "$TP" --rank "$r" --master "$LINK_SELF" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}"
     printf '\n'
   done
 }
@@ -383,11 +383,10 @@ launch() {
     if [[ -n "$worker_ug" && "$worker_ug" != "$CONTAINER_USER" ]]; then
       unwritable=$(wssh find "$WORKER_CACHE_DIR/home" -type d ! -writable -print -quit 2>/dev/null) || true
       [[ -z "$unwritable" ]] || fail E_WORKER "$unwritable on $(worker_host) is not writable by the login rank 1 runs as ($worker_ug). Give $WORKER_CACHE_DIR/home to that login: sudo chown -R $worker_ug $WORKER_CACHE_DIR/home"
-    if [[ -n "$RANK_SECRET_FILE" ]]; then
-      wssh tee "$WORKER_CACHE_DIR/.rank-secret" < "$RANK_SECRET_FILE" >/dev/null \
-        || fail E_RANK_SECRET "Could not place the rank secret on $(worker_host)."
-      wssh chmod 600 "$WORKER_CACHE_DIR/.rank-secret" 2>/dev/null || true
     fi
+    if [[ -n "$RANK_SECRET_FILE" ]]; then
+      wssh sh -c "umask 077; cat > $(printf '%q' "$WORKER_CACHE_DIR/.rank-secret")" < "$RANK_SECRET_FILE" \
+        || fail E_RANK_SECRET "Could not place the rank secret on $(worker_host)."
     fi
     [[ -z "$TEMPLATE_FILE" ]] || wssh tee "$WORKER_TEMPLATE" < "$TEMPLATE_FILE" >/dev/null \
       || fail E_START "Could not place the chat template on $(worker_host)."
@@ -408,7 +407,7 @@ launch() {
     --init --restart=no "${RUN_ARGS[@]}" "${worker_user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}"
     "${WORKER_MOUNTS[@]}" -v "$WORKER_CACHE_DIR:/state")
   [[ -z "$TEMPLATE_FILE" ]] || wcmd+=(-v "$WORKER_TEMPLATE:/templates/chat_template.jinja:ro")
-  wcmd+=(--entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
+  wcmd+=(--entrypoint "$TF_BIN" "$IMAGE" serve /model --tp "$TP" --rank 1 --master "$LINK_SELF" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then
     log "On $(worker_host), over ssh:"
     plan "${wcmd[@]}"
@@ -425,7 +424,7 @@ launch() {
   mounts+=(-v "$CACHE_DIR:/state")
   cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
-    --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
+    --entrypoint "$TF_BIN" "$IMAGE" serve /model --tp "$TP" --rank 0 --master "$LINK_SELF" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then log 'Here:'; plan "${cmd[@]}"; return 0; fi
   "${cmd[@]}" >/dev/null || { stop_both; fail E_START 'Docker could not launch rank 0. Check its error and rerun.'; }
   log "Started rank 0 here (logs: $RUN_LOG_DIR)."

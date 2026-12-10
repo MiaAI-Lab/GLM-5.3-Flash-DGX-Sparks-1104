@@ -233,7 +233,7 @@ build_env_args() {
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e "TENSORFOLD_MEMORY_RESERVE_GIB=$MEMORY_RESERVE_GIB"
     -e "TF_GLM_DENSE_BITS=$(bits "$DENSE")" -e "TF_GLM_HEAD_BITS=$(bits "$HEAD")" -e "TF_GLM_CLEAR_THINKING=$CLEAR_THINKING"
     -e "TF_KV_PAGES=$KV_PAGES" -e "TF_GLM_CE_EXCHANGE=$CE_EXCHANGE" -e "TF_GLM_ABSORB_MMA=$ABSORB_MMA" -e "TF_GLM_W8A8=$W8A8"
-    -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" -e "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT"
+    -e "TF_CUDA_DEVICE=0" -e "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT"
     -e "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" -e "TF_ROCE=$([[ "$ROCE_RING" == on ]] && echo 1 || echo 0)" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
     -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
@@ -284,8 +284,8 @@ show_ranks() {
   for (( r = 3; r >= 0; r-- )); do
     if (( r == 0 )); then printf '  rank 0 here (%s), HTTP server and vision tower:\n    ' "$(hostname)"
     else printf '  rank %s on %s (follows rank 0'"'"'s steps, binds no port):\n    ' "$r" "$(whost "$r")"; fi
-    shq env "TF_GLM_RANK=$r" "TF_GLM_WORLD=$TP" TF_CUDA_DEVICE=0 "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT" "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" \
-      "$TF_BIN" serve /model "${SERVE_ARGS[@]}"
+    shq env TF_CUDA_DEVICE=0 "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT" "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" \
+      "$TF_BIN" serve /model --tp "$TP" --rank "$r" --master "$MASTER_ADDR" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}"
     printf '\n'
   done
 }
@@ -325,7 +325,7 @@ launch() {
     user_args=(); [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$(tp4_container_user "$i")")
     wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
       --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}" "${WMOUNTS[@]}"
-      --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
+      --entrypoint "$TF_BIN" "$IMAGE" serve /model --tp "$TP" --rank "$i" --master "$MASTER_ADDR" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}")
     if [[ "$DRY_RUN" == 1 ]]; then log "On $(whost "$i"), over ssh:"; plan "${wcmd[@]}"; continue; fi
     wssh_n "$i" "${wcmd[@]}" >/dev/null || { stop_all; fail E_START "Could not start rank $i on $(whost "$i"). Check its Docker and the image."; }
     log "Started rank $i on $(whost "$i")."
@@ -338,7 +338,7 @@ launch() {
   mounts+=(-v "$CACHE_DIR:/state" "${RANK_MOUNTS[@]}")
   cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
-    --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
+    --entrypoint "$TF_BIN" "$IMAGE" serve /model --tp "$TP" --rank 0 --master "$MASTER_ADDR" --master-port "$NCCL_PORT" "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then log 'Here:'; plan "${cmd[@]}"; return 0; fi
   "${cmd[@]}" >/dev/null || { stop_all; fail E_START 'Docker could not launch rank 0. Check its error and rerun.'; }
   log "Started rank 0 here (logs: $RUN_LOG_DIR)."
