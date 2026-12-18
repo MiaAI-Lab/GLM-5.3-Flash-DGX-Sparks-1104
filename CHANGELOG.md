@@ -1,5 +1,11 @@
 # Changelog
 
+- **2026-12-18** -- Without `WITH_VIDEO=1` the launchers pass `--vision-video-tokens 64` (the CLI floor): the default
+  image has no `libtfvideo.so`, so `video_url` parts return HTTP 500, yet the GLM family planned 16,384 video rows
+  (x 8 KiB) into every stream's image-rows buffer. That returns about 127.5 MiB a stream at the default 4,096 image
+  tokens, ~0.5 GiB a rank at `PARALLEL=4` (issue #34, derived from the per-stream formula). `WITH_VIDEO=1` and
+  `VISION=0` are unchanged. `scripts/tests/vision-video-tokens.sh` checks both launchers.
+
 - **2026-11-21** -- `L2PF` defaults to `1` and is always passed to the ranks: on TensorFold 1.3.0 an unset
   `TF_GLM_L2PF` means on for a GB10 (`cuda_l2pf.zig`), so every 1.3.0 start already prefetched and `L2PF=0` could not
   turn it off (`TF_GLM_L2PF` is recipe-managed, so exporting it did not help either). Serving is unchanged at the

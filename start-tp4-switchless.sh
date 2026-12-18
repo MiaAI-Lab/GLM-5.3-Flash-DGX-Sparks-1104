@@ -200,6 +200,9 @@ build_serve_args() {
   if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
   [[ -z "$REASONING_EFFORT" ]] || SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
   [[ "$VISION" != 1 ]] || SERVE_ARGS+=(--vision --vision-max-images "$VISION_MAX_IMAGES")
+  # Without libtfvideo.so (WITH_VIDEO=0) video_url parts get HTTP 500, yet the engine plans 16384 video rows a stream
+  # (x 8 KiB) whenever the checkpoint has video token ids: 64, the CLI floor, returns ~127 MiB a stream (issue #34)
+  [[ "$VISION" != 1 || "$WITH_VIDEO" == 1 ]] || SERVE_ARGS+=(--vision-video-tokens 64)
   [[ -z "$TEMPLATE_FILE" ]] || SERVE_ARGS+=(--chat-template /templates/chat_template.jinja)
   case "$DRAFTER" in
     dflash2) SERVE_ARGS+=(--drafter /dflash2 --drafter-bits "$DRAFTER_BITS") ;;
